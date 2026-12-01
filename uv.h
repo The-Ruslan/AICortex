@@ -76,7 +76,7 @@ public:
 		if (fill_elements == 0) return;
 		if (m_mem_type == MemoryType::Device)
 		{
-			const size_t blocks = std::max<size_t>(1, std::min(get_optimal_blocks(fillUniversalVectorKernel<T>), (fill_elements + gpu_block_threads - 1) / gpu_block_threads));
+			const int blocks = static_cast<int>(std::max<size_t>(1, std::min(get_optimal_blocks(fillUniversalVectorKernel<T>), (fill_elements + gpu_block_threads - 1) / gpu_block_threads)));
 			LAUNCH_KERNEL(fillUniversalVectorKernel<T>, blocks, gpu_block_threads, 0, stream, m_data + start, static_cast<T>(value), fill_elements);
 		}
 		else
@@ -249,7 +249,7 @@ public:
 		static DeviceResultCache cache; 
 		checkCudaError(cudaMemsetAsync(cache.d_ptr, 0, sizeof(Tout), stream));
 		const size_t final_size = end < m_size ? end : m_size;
-		const size_t blocks = std::max<size_t>(1, std::min(get_optimal_blocks(transformReduceKernel<T, Tout, Op>), (final_size + gpu_block_threads - 1) / gpu_block_threads));
+		const int blocks = static_cast<int>(std::max<size_t>(1, std::min(get_optimal_blocks(transformReduceKernel<T, Tout, Op>), (final_size + gpu_block_threads - 1) / gpu_block_threads)));
 		LAUNCH_KERNEL((transformReduceKernel<T, Tout, Op>), blocks, gpu_block_threads, 0, stream, m_data, cache.d_ptr, op, final_size);
 		checkCudaError(cudaStreamSynchronize(stream));
 		Tout host_result;
@@ -262,7 +262,7 @@ public:
 		if (n == 0) return;
 		if (m_mem_type == MemoryType::Device)
 		{
-			const size_t blocks = std::max<size_t>(1, std::min(get_optimal_blocks(forEachNUniversalVectorKernel<Op>), (n + gpu_block_threads - 1) / gpu_block_threads));
+			const int blocks = static_cast<int>(std::max<size_t>(1, std::min(get_optimal_blocks(forEachNUniversalVectorKernel<Op>), (n + gpu_block_threads - 1) / gpu_block_threads)));
 			LAUNCH_KERNEL(forEachNUniversalVectorKernel<Op>, blocks, gpu_block_threads, 0, stream, op, n);
 		}
 		else

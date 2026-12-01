@@ -539,7 +539,7 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 	const int lane_id = threadIdx.x & 31;
 	const int outc_groups = outc * k_sq * groups_per_in;
 	float acc_arr[4] = {};
-	#pragma unroll
+	#pragma unroll 4
 	for (int k = 0; k < k_sq; ++k)
 	{
 		const int h_in = h_in_start + k / kernel_size;
@@ -612,7 +612,7 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 	const int u32_stride_in = InC >> 3;
 	const int outc_groups = outc * k_sq * groups_per_in;
 	float fwd_acc_arr[4] = {};
-	#pragma unroll
+	#pragma unroll 4
 	for (int k = 0; k < k_sq; ++k)
 	{
 		const int h_in = h_in_start + k / kernel_size;
@@ -665,7 +665,7 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 		const int curr_inc = inc_base + threadIdx.x;
 		if (curr_inc < InC)
 		{
-			#pragma unroll
+			#pragma unroll 4
 			for (int k = 0; k < k_sq; ++k)
 			{
 				const int h_in = h_in_start + k / kernel_size;
@@ -708,7 +708,7 @@ __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input,
 		const int h_in_start = p / Dimension_out * stride - padding;
 		const int w_in_start = (p & (Dimension_out - 1)) * stride - padding;
 		float fwd_acc_arr[4] = {};
-		#pragma unroll
+		#pragma unroll 4
 		for (int k = 0; k < k_sq; ++k)
 		{
 			const int h_in = h_in_start + k / kernel_size;
@@ -754,7 +754,7 @@ __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input,
 		float dy_normed = 0.0f;
 		if constexpr (!disable_activation) dy_normed = silu_grad(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 		else dy_normed = dy * inv_rms;
-		#pragma unroll
+		#pragma unroll 4
 		for (int k = 0; k < k_sq; ++k)
 		{
 			const int h_in = h_in_start + k / kernel_size;
@@ -792,7 +792,7 @@ __global__ void convDenseBwdGradBiasKernel(const uint32_t* __restrict__ input, c
 		const int h_in_start = p / Dimension_out * stride - padding;
 		const int w_in_start = (p & (Dimension_out - 1)) * stride - padding;
 		float fwd_acc_arr[4] = {};
-		#pragma unroll
+		#pragma unroll 4
 		for (int k = 0; k < k_sq; ++k)
 		{
 			const int h_in = h_in_start + k / kernel_size;

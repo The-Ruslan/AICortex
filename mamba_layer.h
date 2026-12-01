@@ -34,7 +34,7 @@ public:
 				{
 					const size_t global_idx = d_inner + b * mamba_mimo_matrix_elements + row * mamba_mimo_group_size + col;
 					if (global_idx >= real_size_weight) break;
-					master_weights[global_idx] = fmaf(getFastRandomFloatBoundedUniform(global_idx, std::sqrtf(1.0f / mamba_mimo_group_size)), 0.1f, static_cast<float>(row == col));
+					master_weights[global_idx] = fmaf(getFastRandomFloatBoundedUniform(static_cast<uint32_t>(global_idx), std::sqrtf(1.0f / mamba_mimo_group_size)), 0.1f, static_cast<float>(row == col));
 				}
 			}
 		}

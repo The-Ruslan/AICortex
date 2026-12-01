@@ -106,7 +106,7 @@ extern "C" {
 		state->audio_buffer[next_buf].for_each_n(REQUIRED_SHORTS >> 3, AudioProcessorOP{state->audio_buffer[next_buf].data(), rag_raw}, state->stream_audio.get());
 		dim3 blockSize(16, 16);
 		dim3 gridSize(InternalCudaAudioState::BUFFER_SIZE_SAMPLES / (blockSize.x << 1), InternalCudaAudioState::BUFFER_SIZE_SAMPLES / blockSize.y, 1);
-		LAUNCH_KERNEL(resizeKernel<>, gridSize, blockSize, 0, state->stream_audio.get(), state->audio_buffer[next_buf].data(), state->audio_cache.data(), state->audio_buffer[next_buf].size(), 1, InternalCudaAudioState::BUFFER_SIZE_SAMPLES, 1);
+		LAUNCH_KERNEL(resizeKernel<>, gridSize, blockSize, 0, state->stream_audio.get(), state->audio_buffer[next_buf].data(), state->audio_cache.data(), static_cast<int>(state->audio_buffer[next_buf].size()), 1, InternalCudaAudioState::BUFFER_SIZE_SAMPLES, 1);
 		LAUNCH_KERNEL(fftRowKernel<InternalCudaAudioState::BUFFER_SIZE_SAMPLES>, InternalCudaAudioState::BUFFER_SIZE_SAMPLES, gpu_block_threads, 0, state->stream_audio.get(), state->audio_cache.data(), state->d_interim.data());
 		LAUNCH_KERNEL(fftColumnKernel<InternalCudaAudioState::BUFFER_SIZE_SAMPLES>, InternalCudaAudioState::BUFFER_SIZE_SAMPLES, gpu_block_threads, 0, state->stream_audio.get(), state->d_interim.data(), reinterpret_cast<__half*>(state->d_interim.data()));
 		dim3 resizeGridSize(img_resolution / (blockSize.x << 1), img_resolution / blockSize.y, 2);

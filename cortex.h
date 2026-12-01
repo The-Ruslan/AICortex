@@ -274,7 +274,7 @@ private:
 		score = fmaf(entropy_sum, fmaxf(0.001f, 0.01f * powf(0.999f, static_cast<float>(epoch))), score) * score_gamma;
 		grad_output.for_each_n(grad_output.size(), BackwardStepOP<>{grad_output.data(), mamba_block->get_output().data(), action_ptr.data(), score}, stream_backward.get());
 		mamba_block->backward(grad_output.data(), exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), grad_input);
-		for (int i = conv_blocks.size() - 1; i > -1; i--) conv_blocks[i]->backward(grad_input, blocks_data.data() + i * (blocks_data.size() / conv_blocks.size()), blocks_data_scales.data() + i * (blocks_data_scales.size() / conv_blocks.size()), exp.stochasticDepth[i]);
+		for (int i = static_cast<int>(conv_blocks.size()) - 1; i > -1; i--) conv_blocks[i]->backward(grad_input, blocks_data.data() + i * (blocks_data.size() / conv_blocks.size()), blocks_data_scales.data() + i * (blocks_data_scales.size() / conv_blocks.size()), exp.stochasticDepth[i]);
 		patcher->backward(grad_input.data(), exp.blocks_data.data(), exp.blocks_data_scales.data(), grad_input.data());
 		checkCudaError(cudaStreamSynchronize(stream_backward.get()));
 	}
@@ -297,7 +297,8 @@ private:
 		for (int i = 0; i < conv_blocks.size(); i++) conv_blocks[i]->forward(exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), false, false);
 		mamba_block->forward(exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), false, 0);
 		action_ptr.fill(0, action_ptr.size(), 0, stream_forward.get());
-		LAUNCH_KERNEL(setActionsKernel<>, (mamba_block->get_output().size() + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_forward.get(), mamba_block->get_output().data(), action_ptr.data(), mamba_block->get_output().size());
+		const int mamba_block_output_size = static_cast<int>(mamba_block->get_output().size());
+		LAUNCH_KERNEL(setActionsKernel<>, (mamba_block_output_size + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_forward.get(), mamba_block->get_output().data(), action_ptr.data(), mamba_block_output_size);
 		checkCudaError(cudaStreamSynchronize(stream_forward.get()));
 		executeActions();
 	}
@@ -360,7 +361,8 @@ private:
 			return;
 		}
 		action_ptr.fill(0, action_ptr.size(), 0, stream_forward.get());
-		LAUNCH_KERNEL(setActionsKernel<>, (mamba_block->get_output().size() + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_forward.get(), mamba_block->get_output().data(), action_ptr.data(), mamba_block->get_output().size());
+		const int mamba_block_output_size = static_cast<int>(mamba_block->get_output().size());
+		LAUNCH_KERNEL(setActionsKernel<>, (mamba_block_output_size + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_forward.get(), mamba_block->get_output().data(), action_ptr.data(), mamba_block_output_size);
 		checkCudaError(cudaStreamSynchronize(stream_forward.get()));
 		if (meta_forward) return;
 		executeActions();
@@ -629,7 +631,7 @@ public:
 			dimension_old = dimension;
 			input_channels = output_channels;
 		}
-		const int final_output_channels = keybinds.size() + total_bits_mouse, final_output_channels_padded = (final_output_channels + 31) & ~31;
+		const int final_output_channels = static_cast<int>(keybinds.size()) + total_bits_mouse, final_output_channels_padded = (final_output_channels + 31) & ~31;
 		const bool is_in_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE || work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE_ON_TRAIN;
 		const bool is_in_inference_on_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE;
 		const bool is_in_inference_on_critic_only = work_mode.load(std::memory_order_acquire) == E_Workmode::TRAIN_BY_USER_CRITIC_ONLY;
@@ -700,7 +702,7 @@ public:
 		action_prevs.resize(reinterpret_cast<action_type*>(host_main_ptr), action_ptr.size(), 0, MemoryType::PinnedHost);
 		host_main_ptr += w_bytes;
 		if (critic) critic->initData(isLoaded, (std::filesystem::path(dir_path) / "critic.bin").string(), dev_side_ptr, host_side_ptr, dev_side_ptr_weights, dev_side_ptr_biases, total_size_grad_weights, total_size_grad_biases, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, dev_side_ptr_grad_buffer_a);
-		if (hall_of_shame) hall_of_shame->initData(host_side_ptr, blocks_data_size, conv_blocks.size());
+		if (hall_of_shame) hall_of_shame->initData(host_side_ptr, blocks_data_size, static_cast<int>(conv_blocks.size()));
 		w_bytes = align16(conv_blocks.size() * pipo_db_num_groups * sizeof(uint32_t) << 2);
 		blocks_data.resize(reinterpret_cast<uint32_t*>(dev_side_ptr), conv_blocks.size() * pipo_db_num_groups << 2, MemoryType::Device);
 		dev_side_ptr += w_bytes;
