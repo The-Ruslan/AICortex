@@ -300,6 +300,7 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 	const int outc = block_base_outc + threadIdx.x;
 	__shared__ float smem_warps[warps], smem_dy_normed[channels_per_block];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
+	if (threadIdx.x < channels_per_block) smem_dy_normed[threadIdx.x] = 0.0f;
 	if (outc >= OutC) return;
 	const int groups_per_in = InC >> 5, u32_stride_in = InC >> 3;
 	const int spatial_groups = blockIdx.x * groups_per_in, outc_groups = outc * groups_per_in;
@@ -363,7 +364,7 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 		{
 			float acc_input = 0.0f;
 			#pragma unroll 4
-			for (int i = 0; i < channels_per_block; ++i) acc_input = fmaf(smem_dy_normed[i], master_weights[block_base_outc + i * InC + curr_inc], acc_input);
+			for (int i = 0; i < channels_per_block; ++i) if (block_base_outc + i < OutC) acc_input = fmaf(smem_dy_normed[i], master_weights[(block_base_outc + i) * InC + curr_inc], acc_input);
 			atomicAdd(&grad_input[block_base_dim + curr_inc], acc_input);
 		}
 	}
@@ -371,75 +372,94 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 template <bool disable_activation = false, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_weights, int InC, int OutC, int NHW)
 {
+	constexpr int chunks_per_norm = channels_per_block / dim_block_pw_bwd_gw_size;
+	constexpr int pixels_per_substep = dim_block_pw_bwd_gw_size / chunks_per_norm;
+	constexpr int substeps = dim_block_pw_bwd_gw_size / pixels_per_substep;
 	const int outc = blockIdx.x * dim_block_pw_bwd_gw_size + threadIdx.x;
 	const int inc_load = blockIdx.y * dim_block_pw_bwd_gw_size + threadIdx.x;
 	const int lane_id = threadIdx.x & 31;
 	const int groups_per_in = InC >> 5, u32_stride_in = InC >> 3;
-	const int outc_groups = outc * groups_per_in;
-	constexpr int warps_per_gn_group = channels_per_block / dim_block_pw_bwd_gw_size;
-	constexpr int gn_groups_per_block = dim_block_pw_bwd_gw_size * dim_block_pw_bwd_gw_size / channels_per_block;
+	const int p_local = threadIdx.y / chunks_per_norm;
+	const int c_chunk = threadIdx.y & (chunks_per_norm - 1);
+	const int target_c_chunk = blockIdx.x & (chunks_per_norm - 1);
+	const int norm_group_base = (blockIdx.x & ~(chunks_per_norm - 1)) * dim_block_pw_bwd_gw_size;
+	const int norm_outc = norm_group_base + c_chunk * dim_block_pw_bwd_gw_size + threadIdx.x;
+	const int norm_outc_groups = norm_outc * groups_per_in;
 	__shared__ float smem_in[dim_block_pw_bwd_gw_size][dim_block_pw_bwd_gw_size + 1];
-	__shared__ float smem_gn_warps[dim_block_pw_bwd_gw_size];
-	__shared__ float smem_gn_groups[gn_groups_per_block > 0 ? gn_groups_per_block : 1];
 	__shared__ float smem_grad_out[dim_block_pw_bwd_gw_size][dim_block_pw_bwd_gw_size + 1];
+	__shared__ float smem_chunk_sq[pixels_per_substep][chunks_per_norm];
 	float sum[4] = {};
-	[[maybe_unused]] const float bias = biases[outc];
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
+	const int valid_channels_in_norm = min(OutC, channels_per_block);
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(valid_channels_in_norm));
+	[[maybe_unused]] const float norm_bias = norm_outc < OutC ? biases[norm_outc] : 0.0f;
 	for (int p_base = 0; p_base < NHW; p_base += dim_block_pw_bwd_gw_size)
 	{
-		const int p = p_base + threadIdx.y, spatial_groups_fwd = p * groups_per_in;
-		smem_in[threadIdx.y][threadIdx.x] = dequantize_scalar(input[p * u32_stride_in + (inc_load >> 3)], inc_load & 7, input_scales[spatial_groups_fwd + (inc_load >> 5)]);
-		const uint4* __restrict__ w_v4 = reinterpret_cast<const uint4*>(weights) + outc_groups;
-		const uint4* __restrict__ input_v4_base = reinterpret_cast<const uint4*>(input + p * u32_stride_in);
-		uint4 curr_w = w_v4[0], curr_in_v4 = lane_id == 0 ? input_v4_base[0] : make_uint4(0, 0, 0, 0);
-		int8_t curr_in_scale = input_scales[spatial_groups_fwd], curr_w_scale = weight_scales[outc_groups];
-		float fwd_acc = 0.0f;
-		uint32_t dot_shared[4];
-		for (int g = 1; g < groups_per_in; ++g)
+		const int p_in = p_base + threadIdx.y;
+		if (p_in < NHW) smem_in[threadIdx.y][threadIdx.x] = dequantize_scalar(input[p_in * u32_stride_in + (inc_load >> 3)], inc_load & 7, input_scales[p_in * groups_per_in + (inc_load >> 5)]);
+		else smem_in[threadIdx.y][threadIdx.x] = 0.0f;
+		#pragma unroll
+		for (int sub_p = 0; sub_p < substeps; ++sub_p)
 		{
-			uint4 next_w = w_v4[g], next_in_v4 = lane_id == 0 ? input_v4_base[g] : make_uint4(0, 0, 0, 0);
-			const int8_t next_in_scale = input_scales[spatial_groups_fwd + g], next_w_scale = weight_scales[outc_groups + g];
-			const auto& w_val_ptr = reinterpret_cast<const uint32_t(&)[4]>(curr_w);
-			const auto& shared_in = reinterpret_cast<const uint32_t(&)[4]>(curr_in_v4);
-			int partial_sum = 0;
+			const int p_row = sub_p * pixels_per_substep + p_local;
+			const int p_curr = p_base + p_row;
+			const bool is_valid = p_curr < NHW && norm_outc < OutC;
+			float fwd_acc = 0.0f;
+			if (is_valid)
+			{
+				const int spatial_groups_fwd = p_curr * groups_per_in;
+				const uint4* __restrict__ w_v4 = reinterpret_cast<const uint4*>(weights) + norm_outc_groups;
+				const uint4* __restrict__ input_v4_base = reinterpret_cast<const uint4*>(input + p_curr * u32_stride_in);
+				uint4 curr_w = w_v4[0], curr_in_v4 = lane_id == 0 ? input_v4_base[0] : make_uint4(0, 0, 0, 0);
+				int8_t curr_in_scale = input_scales[spatial_groups_fwd], curr_w_scale = weight_scales[norm_outc_groups];
+				uint32_t dot_shared[4];
+				for (int g = 1; g < groups_per_in; ++g)
+				{
+					uint4 next_w = w_v4[g], next_in_v4 = lane_id == 0 ? input_v4_base[g] : make_uint4(0, 0, 0, 0);
+					const int8_t next_in_scale = input_scales[spatial_groups_fwd + g], next_w_scale = weight_scales[norm_outc_groups + g];
+					const auto& w_val_ptr = reinterpret_cast<const uint32_t(&)[4]>(curr_w);
+					const auto& shared_in = reinterpret_cast<const uint32_t(&)[4]>(curr_in_v4);
+					int partial_sum = 0;
+					#pragma unroll
+					for (int i = 0; i < 4; ++i) dot_shared[i] = __shfl_sync(0xFFFFFFFF, shared_in[i], 0);
+					#pragma unroll
+					for (int i = 0; i < 4; ++i) partial_sum += dot_int4(dot_shared[i], w_val_ptr[i]);
+					fwd_acc = fmaf(dequantize_scale(curr_in_scale), dequantize_scale(curr_w_scale) * partial_sum, fwd_acc);
+					curr_w = next_w;
+					curr_in_v4 = next_in_v4;
+					curr_in_scale = next_in_scale;
+					curr_w_scale = next_w_scale;
+				}
+				const auto& w_val_ptr = reinterpret_cast<const uint32_t(&)[4]>(curr_w);
+				const auto& shared_in = reinterpret_cast<const uint32_t(&)[4]>(curr_in_v4);
+				int partial_sum = 0;
+				#pragma unroll
+				for (int i = 0; i < 4; ++i) dot_shared[i] = __shfl_sync(0xFFFFFFFF, shared_in[i], 0);
+				#pragma unroll
+				for (int i = 0; i < 4; ++i) partial_sum += dot_int4(dot_shared[i], w_val_ptr[i]);
+				fwd_acc = fmaf(dequantize_scale(curr_in_scale), dequantize_scale(curr_w_scale) * partial_sum, fwd_acc);
+			}
+			float local_sq = fwd_acc * fwd_acc;
 			#pragma unroll
-			for (int i = 0; i < 4; ++i) dot_shared[i] = __shfl_sync(0xFFFFFFFF, shared_in[i], 0);
-			#pragma unroll
-			for (int i = 0; i < 4; ++i) partial_sum += dot_int4(dot_shared[i], w_val_ptr[i]);
-			fwd_acc = fmaf(dequantize_scale(curr_in_scale), dequantize_scale(curr_w_scale) * partial_sum, fwd_acc);
-			curr_w = next_w;
-			curr_in_v4 = next_in_v4;
-			curr_in_scale = next_in_scale;
-			curr_w_scale = next_w_scale;
+			for (int offset = 16; offset > 0; offset >>= 1) local_sq += __shfl_xor_sync(0xFFFFFFFF, local_sq, offset);
+			if (lane_id == 0) smem_chunk_sq[p_local][c_chunk] = local_sq;
+			__syncthreads();
+			if (c_chunk == target_c_chunk)
+			{
+				if (is_valid)
+				{
+					float block_sq = 0.0f;
+					#pragma unroll
+					for (int c = 0; c < chunks_per_norm; ++c) block_sq += smem_chunk_sq[p_local][c];
+					const float inv_rms = __frsqrt_rn(fmaf(block_sq, min_inv_chunk_out, epsilon));
+					const float dy = grad_output[p_curr * OutC + norm_outc];
+					if constexpr (!disable_activation) smem_grad_out[p_row][threadIdx.x] = silu_grad(fmaf(fwd_acc, inv_rms, norm_bias), dy) * inv_rms;
+					else smem_grad_out[p_row][threadIdx.x] = dy * inv_rms;
+				}
+				else smem_grad_out[p_row][threadIdx.x] = 0.0f;
+			}
+			__syncthreads();
 		}
-		const auto& w_val_ptr = reinterpret_cast<const uint32_t(&)[4]>(curr_w);
-		const auto& shared_in = reinterpret_cast<const uint32_t(&)[4]>(curr_in_v4);
-		int partial_sum = 0;
-		#pragma unroll
-		for (int i = 0; i < 4; ++i) dot_shared[i] = __shfl_sync(0xFFFFFFFF, shared_in[i], 0);
-		#pragma unroll
-		for (int i = 0; i < 4; ++i) partial_sum += dot_int4(dot_shared[i], w_val_ptr[i]);
-		fwd_acc = fmaf(dequantize_scale(curr_in_scale), dequantize_scale(curr_w_scale) * partial_sum, fwd_acc);
-		float local_sq = fwd_acc * fwd_acc;
-		const float dy = grad_output[p * OutC + outc];
-		#pragma unroll
-		for (int offset = 16; offset > 0; offset >>= 1) local_sq += __shfl_xor_sync(0xFFFFFFFF, local_sq, offset);
-		if (lane_id == 0) smem_gn_warps[threadIdx.y] = local_sq;
-		__syncthreads();
-		if (threadIdx.y == 0 && lane_id < blockDim.y / warps_per_gn_group)
-		{
-			float group_sum = 0.0f;
-			const int group_start_warp = lane_id * warps_per_gn_group;
-			#pragma unroll
-			for (int i = 0; i < warps_per_gn_group; ++i) group_sum += smem_gn_warps[group_start_warp + i];
-			smem_gn_groups[lane_id] = group_sum;
-		}
-		__syncthreads();
-		const float inv_rms = __frsqrt_rn(fmaf(smem_gn_groups[threadIdx.y / warps_per_gn_group], min_inv_chunk_out, epsilon));
-		if constexpr (!disable_activation) smem_grad_out[threadIdx.y][threadIdx.x] = silu_grad(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
-		else smem_grad_out[threadIdx.y][threadIdx.x] = dy * inv_rms;
 		float go[4], gi[4];
-		__syncthreads();
 		#pragma unroll
 		for (int k = 0; k < dim_block_pw_bwd_gw_size; k += 4)
 		{
