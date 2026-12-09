@@ -2,7 +2,7 @@
 #include "kernels.h"
 
 template <typename T>
-struct MambaWeightsOP
+struct MambaWeightsAreOP
 {
 	T* ptr;
 	const float base_a;
@@ -12,9 +12,10 @@ struct MambaWeightsOP
 class MambaLayer
 {
 private:
-	const int in_channels, out_channels, d_inner, h_states_size, real_size_weight, num_groups, activation_type;
+	const int in_channels, out_channels, d_inner, h_states_size, real_size_weight, num_groups;
+	const E_ActivationType activation_type;
 	cudaStream_t stream_forward, stream_backward;
-	const float learning_rate, f_penalty, base_a_re;
+	const float learning_rate, f_penalty, base_a_re, base_a_im;
 	universal_vector<uint32_t> weights;
 	universal_vector<int8_t> weight_scales;
 	universal_vector<float> master_weights, biases, grad_weights, grad_biases;
@@ -39,8 +40,8 @@ public:
 			}
 		}
 		const size_t off_A_re = d_inner + (d_inner << 5) + h_states_size + h_states_size, off_A_im = off_A_re + h_states_size;
-		master_weights.for_each_n(h_states_size, MambaWeightsOP<float>{master_weights.data() + off_A_re, base_a_re}, 0);
-		master_weights.fill(off_A_im, off_A_im + h_states_size, 0.001f, 0);
+		master_weights.for_each_n(h_states_size, MambaWeightsAreOP<float>{master_weights.data() + off_A_re, base_a_re}, 0);
+		master_weights.fill(off_A_im, off_A_im + h_states_size, base_a_im, 0);
 		LAUNCH_KERNEL(quantizeKernel<>, (num_groups + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, 0, master_weights.data(), weights.data(), weight_scales.data(), real_size_weight, real_size_weight);
 	}
 	void saveToFile(std::string pathFile) const
@@ -80,7 +81,7 @@ public:
 	}
 	MambaLayer(int input_channels, int output_channels, cudaStream_t stream_fwd, int* total_size_grad_weights, int* total_size_grad_biases,
 			   cudaStream_t stream_bwd, float learningRate, float penalty, size_t* total_mem_device, size_t* total_mem_host,
-			   size_t* total_learnable_data, size_t* total_learnable_data_count, int type_activation, float a_re_base) :
+			   size_t* total_learnable_data, size_t* total_learnable_data_count, E_ActivationType type_activation, float a_re_base, float a_im_base) :
 		in_channels(input_channels), out_channels(output_channels),
 		d_inner(in_channels << 1),
 		h_states_size(d_inner * mamba_d_state),
@@ -88,7 +89,7 @@ public:
 		num_groups(real_size_weight >> 5),
 		activation_type(type_activation),
 		stream_forward(stream_fwd), stream_backward(stream_bwd),
-		learning_rate(learningRate), f_penalty(penalty), base_a_re(a_re_base)
+		learning_rate(learningRate), f_penalty(penalty), base_a_re(a_re_base), base_a_im(a_im_base)
 	{
 		*total_size_grad_weights = *total_size_grad_weights < real_size_weight ? real_size_weight : *total_size_grad_weights;
 		*total_size_grad_biases = *total_size_grad_biases < out_channels ? out_channels : *total_size_grad_biases;
@@ -154,9 +155,10 @@ public:
 		if (update_state) LAUNCH_KERNEL(mambaSSMFwdStateKernel<true>, d_inner / gpu_block_threads, gpu_block_threads, 0, stream_forward, input, input_scales, weights.data(), weight_scales.data(), h_states.data(), trace_A.data(), trace_B.data(), trace_Delta.data(), y_ssm.data(), in_channels, d_inner);
 		else LAUNCH_KERNEL(mambaSSMFwdStateKernel<false>, d_inner / gpu_block_threads, gpu_block_threads, 0, stream_forward, input, input_scales, weights.data(), weight_scales.data(), h_states.data(), trace_A.data(), trace_B.data(), trace_Delta.data(), y_ssm.data(), in_channels, d_inner);
 		const int act_grid = (out_channels + gpu_block_threads - 1) / gpu_block_threads;
-		if (activation_type == 0) LAUNCH_KERNEL(mambaSSMFwdOutProjKernel<0>, act_grid, gpu_block_threads, 0, stream_forward, y_ssm.data(), weights.data(), weight_scales.data(), biases.data(), mamba_output.data(), out_channels, d_inner);
-		else if (activation_type == 1) LAUNCH_KERNEL(mambaSSMFwdOutProjKernel<1>, act_grid, gpu_block_threads, 0, stream_forward, y_ssm.data(), weights.data(), weight_scales.data(), biases.data(), mamba_output.data(), out_channels, d_inner);
-		else LAUNCH_KERNEL(mambaSSMFwdOutProjKernel<2>, act_grid, gpu_block_threads, 0, stream_forward, y_ssm.data(), weights.data(), weight_scales.data(), biases.data(), mamba_output.data(), out_channels, d_inner);
+		dispatch_activation(activation_type, [&](auto act_tag) {
+			constexpr E_ActivationType ACT = decltype(act_tag)::value;
+			LAUNCH_KERNEL(mambaSSMFwdOutProjKernel<ACT>, act_grid, gpu_block_threads, 0, stream_forward, y_ssm.data(), weights.data(), weight_scales.data(), biases.data(), mamba_output.data(), out_channels, d_inner);
+		});
 	}
 	void backward(const float* grad_output, const uint32_t* input, const int8_t* input_scales, universal_vector<float>& grad_input)
 	{
@@ -167,9 +169,10 @@ public:
 		dim3 proj_grid(out_channels >> 5, d_inner / gpu_block_threads, 1);
 		LAUNCH_KERNEL(mambaSSMBwdOutProjKernel<>, proj_grid, gpu_block_threads, 0, stream_backward, input, input_scales, h_states.data(), master_weights.data(), mamba_output.data(), in_channels, out_channels, d_inner);
 		const int act_grid = (out_channels + gpu_block_threads - 1) / gpu_block_threads;
-		if (activation_type == 0) LAUNCH_KERNEL(mambaSSMBwdNormActKernel<0>, act_grid, gpu_block_threads, 0, stream_backward, mamba_output.data(), biases.data(), grad_output, grad_biases.data(), out_channels);
-		else if (activation_type == 1) LAUNCH_KERNEL(mambaSSMBwdNormActKernel<1>, act_grid, gpu_block_threads, 0, stream_backward, mamba_output.data(), biases.data(), grad_output, grad_biases.data(), out_channels);
-		else LAUNCH_KERNEL(mambaSSMBwdNormActKernel<2>, act_grid, gpu_block_threads, 0, stream_backward, mamba_output.data(), biases.data(), grad_output, grad_biases.data(), out_channels);
+		dispatch_activation(activation_type, [&](auto act_tag) {
+			constexpr E_ActivationType ACT = decltype(act_tag)::value;
+			LAUNCH_KERNEL(mambaSSMBwdNormActKernel<ACT>, act_grid, gpu_block_threads, 0, stream_backward, mamba_output.data(), biases.data(), grad_output, grad_biases.data(), out_channels);
+		});
 		LAUNCH_KERNEL(mambaSSMApplyTracesKernel<>, d_inner / gpu_block_threads, gpu_block_threads, 0, stream_backward, input, input_scales, mamba_output.data(), h_states.data(), trace_A.data(), trace_B.data(), trace_Delta.data(), master_weights.data(), grad_weights.data(), grad_input.data(), in_channels, out_channels, d_inner);
 		const float sum_sq_w = grad_weights.transform_reduce<float>(SquareOp<float>{}, real_size_weight, stream_backward);
 		const float sum_sq_b = grad_biases.transform_reduce<float>(SquareOp<float>{}, out_channels, stream_backward);

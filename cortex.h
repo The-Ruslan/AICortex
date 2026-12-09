@@ -610,7 +610,7 @@ public:
 		exp.stochasticDepth.resize(conv_block_depth_patchified);
 		{
 			constexpr int output_channels = (static_cast<int>(base_channels + (final_channels - base_channels) * inv_depth * inv_depth * inv_depth + 0.5f) + 31) & ~31;
-			patcher = std::make_unique<ConvLayer>(input_channels, output_channels, 4, 4, dimension, dimension >> 2, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, stream_backward.get(), learning_rate, penalty_first, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, true);
+			patcher = std::make_unique<ConvLayer>(input_channels, output_channels, 4, 4, dimension, dimension >> 2, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, stream_backward.get(), learning_rate, penalty_first, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::None);
 			dimension = dimension >> 2;
 			dimension_old = dimension;
 			input_channels = output_channels;
@@ -635,7 +635,7 @@ public:
 		const bool is_in_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE || work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE_ON_TRAIN;
 		const bool is_in_inference_on_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE;
 		const bool is_in_inference_on_critic_only = work_mode.load(std::memory_order_acquire) == E_Workmode::TRAIN_BY_USER_CRITIC_ONLY;
-		mamba_block = std::make_unique<MambaBlock>(final_channels, final_output_channels_padded, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, 1.0f, 1.0f, stream_backward.get(), learning_rate, penalty_val, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count);
+		mamba_block = std::make_unique<MambaBlock>(final_channels, final_output_channels_padded, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, 1.0f, 1.0f, stream_backward.get(), learning_rate, penalty_val, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::Sigmoid, 8.8f, 0.001f);
 		if (!is_in_inference && !is_in_inference_on_critic_only)
 		{
 			hall_of_shame = std::make_unique<HallOfShame>(exp_buffer_size_total);

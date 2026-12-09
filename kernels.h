@@ -96,16 +96,40 @@ __device__ __forceinline__ uint32_t pack_8_elements_to_u32(float inv_out_scale, 
 }
 __device__ __forceinline__ int dot_int4(uint32_t a, uint32_t b) { return __dp4a(static_cast<int>(a & 0xF0F0F0F0), static_cast<int>(b & 0xF0F0F0F0), __dp4a(static_cast<int>((a << 4) & 0xF0F0F0F0), static_cast<int>((b << 4) & 0xF0F0F0F0), 0)) >> 8; }
 __device__ __forceinline__ float sigmoid(float x) { return __frcp_rn(1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoid_grad(float x, float dy)
+{
+	const float sig = sigmoid(x);
+	return dy * sig * (1.0f - sig);
+}
 __device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
 __device__ __forceinline__ float silu_grad(float x, float dy)
 {
 	const float sig = sigmoid(x);
 	return dy * sig * fmaf(x, 1.0f - sig, 1.0f);
 }
-__device__ __forceinline__ float sigmoid_grad(float x, float dy)
+__device__ __forceinline__ float smooth_silu(float x) { return 0.5f * x * fmaf(x, __frsqrt_rn(fmaf(0.365f * x, x, 1.0f)), 1.0f); }
+__device__ __forceinline__ float smooth_silu_grad(float x, float dy)
 {
-	const float sig = sigmoid(x);
-	return dy * sig * (1.0f - sig);
+	const float inv_s = __frsqrt_rn(fmaf(0.365f * x, x, 1.0f));
+	return dy * 0.5f * fmaf(x, fmaf(inv_s * inv_s, inv_s, inv_s), 1.0f);
+}
+template <E_ActivationType act_type>
+__device__ __forceinline__ float apply_activation(float x)
+{
+	if constexpr (act_type == E_ActivationType::None) return x;
+	else if constexpr (act_type == E_ActivationType::Silu) return silu(x);
+	else if constexpr (act_type == E_ActivationType::Sigmoid) return sigmoid(x);
+	else if constexpr (act_type == E_ActivationType::SmoothSilu) return smooth_silu(x);
+	else static_assert(act_type == E_ActivationType::None, "Unsupported activation type");
+}
+template <E_ActivationType act_type>
+__device__ __forceinline__ float apply_activation_grad(float x, float dy)
+{
+	if constexpr (act_type == E_ActivationType::None) return dy;
+	else if constexpr (act_type == E_ActivationType::Silu) return silu_grad(x, dy);
+	else if constexpr (act_type == E_ActivationType::Sigmoid) return sigmoid_grad(x, dy);
+	else if constexpr (act_type == E_ActivationType::SmoothSilu) return smooth_silu_grad(x, dy);
+	else static_assert(act_type == E_ActivationType::None, "Unsupported activation type");
 }
 __device__ __forceinline__ __half2 complex_mul_half2(__half2 a, __half2 b)
 {
@@ -226,7 +250,7 @@ __global__ void __launch_bounds__(gpu_block_threads, 4) updateParamsKernel(float
 		data_v4[v_idx] = *reinterpret_cast<uint4*>(local_d);
 	}
 }
-template <bool disable_activation = false, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseFwdKernel(const uint32_t* __restrict__ input, const uint32_t* __restrict__ weights, const int8_t* __restrict__ input_scales, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, uint32_t* __restrict__ output, int8_t* __restrict__ output_scales, int InC, int OutC)
 {
 	constexpr int warps = channels_per_block >> 5;
@@ -278,8 +302,7 @@ __global__ void convPointwiseFwdKernel(const uint32_t* __restrict__ input, const
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
 	__syncthreads();
-	activated_acc = fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc);
-	if constexpr (!disable_activation) activated_acc = silu(activated_acc);
+	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc));
 	float group_max = fabsf(activated_acc);
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
@@ -292,7 +315,7 @@ __global__ void convPointwiseFwdKernel(const uint32_t* __restrict__ input, const
 	if (lane_id_v8 == 0) output[spatial_idx_out_base + (outc >> 3)] = val;
 	if (lane_id == 0) output_scales[(spatial_idx_out_base >> 2) + (outc >> 5)] = quantize_scale(out_scale);
 }
-template <bool disable_activation = false, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, const float* __restrict__ master_weights, float* __restrict__ grad_input, int InC, int OutC)
 {
 	constexpr int warps = channels_per_block >> 5;
@@ -353,10 +376,9 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 	}
 	__syncthreads();
 	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
-	if constexpr (!disable_activation) smem_dy_normed[threadIdx.x] = silu_grad(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
-	else smem_dy_normed[threadIdx.x] = dy * inv_rms;
-	__syncthreads();
+	smem_dy_normed[threadIdx.x] = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 	const int block_base_dim = blockIdx.x * InC;
+	__syncthreads();
 	for (int inc_base = 0; inc_base < InC; inc_base += channels_per_block)
 	{
 		const int curr_inc = inc_base + threadIdx.x;
@@ -369,7 +391,7 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 		}
 	}
 }
-template <bool disable_activation = false, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_weights, int InC, int OutC, int NHW)
 {
 	constexpr int chunks_per_norm = channels_per_block / dim_block_pw_bwd_gw_size;
@@ -389,8 +411,7 @@ __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ in
 	__shared__ float smem_grad_out[dim_block_pw_bwd_gw_size][dim_block_pw_bwd_gw_size + 1];
 	__shared__ float smem_chunk_sq[pixels_per_substep][chunks_per_norm];
 	float sum[4] = {};
-	const int valid_channels_in_norm = min(OutC, channels_per_block);
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(valid_channels_in_norm));
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
 	[[maybe_unused]] const float norm_bias = norm_outc < OutC ? biases[norm_outc] : 0.0f;
 	for (int p_base = 0; p_base < NHW; p_base += dim_block_pw_bwd_gw_size)
 	{
@@ -447,13 +468,12 @@ __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ in
 			{
 				if (is_valid)
 				{
+					const float dy = grad_output[p_curr * OutC + norm_outc];
 					float block_sq = 0.0f;
 					#pragma unroll
 					for (int c = 0; c < chunks_per_norm; ++c) block_sq += smem_chunk_sq[p_local][c];
 					const float inv_rms = __frsqrt_rn(fmaf(block_sq, min_inv_chunk_out, epsilon));
-					const float dy = grad_output[p_curr * OutC + norm_outc];
-					if constexpr (!disable_activation) smem_grad_out[p_row][threadIdx.x] = silu_grad(fmaf(fwd_acc, inv_rms, norm_bias), dy) * inv_rms;
-					else smem_grad_out[p_row][threadIdx.x] = dy * inv_rms;
+					smem_grad_out[p_row][threadIdx.x] = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, norm_bias), dy) * inv_rms;
 				}
 				else smem_grad_out[p_row][threadIdx.x] = 0.0f;
 			}
@@ -474,7 +494,7 @@ __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ in
 	}
 	grad_weights[outc * InC + blockIdx.y * dim_block_pw_bwd_gw_size + threadIdx.y] = sum[0] + sum[1] + sum[2] + sum[3];
 }
-template <bool disable_activation = false, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseBwdGradBiasKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int InC, int OutC, int NHW)
 {
 	constexpr int warps = channels_per_block >> 5;
@@ -537,13 +557,12 @@ __global__ void convPointwiseBwdGradBiasKernel(const uint32_t* __restrict__ inpu
 			if (lane_id == 0) smem_warps[0] = block_sq;
 		}
 		__syncthreads();
-		const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], min_inv_chunk_out, epsilon));
-		if constexpr (!disable_activation) bias_grad_accumulator += silu_grad(fmaf(fwd_acc, inv_rms, bias), dy);
-		else bias_grad_accumulator += dy;
+		[[maybe_unused]] const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], min_inv_chunk_out, epsilon));
+		bias_grad_accumulator += apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy);
 	}
 	grad_biases[outc] = bias_grad_accumulator;
 }
-template <bool disable_activation = true, int kernel_size = 4, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block = gpu_block_threads>
 __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uint32_t* __restrict__ weights, const int8_t* __restrict__ input_scales, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, uint32_t* __restrict__ output, int8_t* __restrict__ output_scales, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
@@ -601,8 +620,7 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
 	__syncthreads();
-	activated_acc = fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc);
-	if constexpr (!disable_activation) activated_acc = silu(activated_acc);
+	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc));
 	float group_max = fabsf(activated_acc);
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
@@ -615,7 +633,7 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 	if (lane_id_v8 == 0) output[spatial_idx_out_base + (outc >> 3)] = val;
 	if (lane_id == 0) output_scales[(spatial_idx_out_base >> 2) + (outc >> 5)] = quantize_scale(out_scale);
 }
-template <bool disable_activation = true, int kernel_size = 4, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block = gpu_block_threads>
 __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, const float* __restrict__ master_weights, float* __restrict__ grad_input, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
@@ -676,8 +694,7 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 	}
 	__syncthreads();
 	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
-	if constexpr (!disable_activation) smem_dy_normed[threadIdx.x] = silu_grad(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
-	else smem_dy_normed[threadIdx.x] = dy * inv_rms;
+	smem_dy_normed[threadIdx.x] = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 	__syncthreads();
 	const int block_base_outc = blockIdx.y * channels_per_block;
 	for (int inc_base = 0; inc_base < InC; inc_base += channels_per_block)
@@ -705,7 +722,7 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 		}
 	}
 }
-template <bool disable_activation = true, int kernel_size = 4, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block = gpu_block_threads>
 __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_weights, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
@@ -771,9 +788,7 @@ __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input,
 		}
 		__syncthreads();
 		const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], min_inv_chunk_out, epsilon));
-		float dy_normed = 0.0f;
-		if constexpr (!disable_activation) dy_normed = silu_grad(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
-		else dy_normed = dy * inv_rms;
+		const float dy_normed = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 		#pragma unroll 4
 		for (int k = 0; k < k_sq; ++k)
 		{
@@ -789,7 +804,7 @@ __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input,
 	#pragma unroll
 	for (int k = 0; k < k_sq; ++k) grad_weights[(outc * k_sq + k) * InC + blockIdx.y] = sum_grad_w[k];
 }
-template <bool disable_activation = true, int kernel_size = 4, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block = gpu_block_threads>
 __global__ void convDenseBwdGradBiasKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
@@ -854,9 +869,8 @@ __global__ void convDenseBwdGradBiasKernel(const uint32_t* __restrict__ input, c
 			if (lane_id == 0) smem_warps[0] = block_sq;
 		}
 		__syncthreads();
-		const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], min_inv_chunk_out, epsilon));
-		if constexpr (!disable_activation) bias_grad_accumulator += silu_grad(fmaf(fwd_acc, inv_rms, bias), dy);
-		else bias_grad_accumulator += dy;
+		[[maybe_unused]] const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], min_inv_chunk_out, epsilon));
+		bias_grad_accumulator += apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy);
 	}
 	grad_biases[outc] = bias_grad_accumulator;
 }
@@ -1226,7 +1240,7 @@ __global__ void __launch_bounds__(threads_per_block, 2) mambaSSMFwdStateKernel(c
 		}
 	}
 }
-template <int activation_type = 1, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void __launch_bounds__(channels_per_block, 4) mambaSSMFwdOutProjKernel(const float* __restrict__ y_ssm, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, float* __restrict__ output, int OutC, int d_inner)
 {
 	constexpr int warps = channels_per_block >> 5;
@@ -1280,6 +1294,7 @@ __global__ void __launch_bounds__(channels_per_block, 4) mambaSSMFwdOutProjKerne
 	}
 	if (oc >= OutC) return;
 	float local_sq = acc * acc;
+	const float bias = biases[oc];
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) local_sq += __shfl_xor_sync(0xFFFFFFFF, local_sq, offset);
 	if (lane_id == 0) smem_warps[warp_id] = local_sq;
@@ -1293,10 +1308,7 @@ __global__ void __launch_bounds__(channels_per_block, 4) mambaSSMFwdOutProjKerne
 	}
 	__syncthreads();
 	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
-	const float val = fmaf(acc, inv_rms, biases[oc]);
-	if constexpr (activation_type == 0) output[oc] = val;
-    else if constexpr (activation_type == 1) output[oc] = silu(val);
-    else output[oc] = sigmoid(val);
+	output[oc] = apply_activation<act_type>(fmaf(acc, inv_rms, bias));
 }
 template <int threads_per_block = gpu_block_threads>
 __global__ void mambaSSMBwdOutProjKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const float2* __restrict__ h_states, const float* __restrict__ master_weights, float* __restrict__ raw_out_buf, int InC, int OutC, int d_inner)
@@ -1339,7 +1351,7 @@ __global__ void mambaSSMBwdOutProjKernel(const uint32_t* __restrict__ input, con
 	for (int offset = 4; offset > 0; offset >>= 1) sum_out += __shfl_sync(0xFFFFFFFF, sum_out, offset);
 	if (lane_id_v8 == 0) atomicAdd(&raw_out_buf[oc], sum_out);
 }
-template <int activation_type = 1, int channels_per_block = gpu_block_threads>
+template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void mambaSSMBwdNormActKernel(float* __restrict__ raw_out_to_g_normed, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int OutC)
 {
 	constexpr int warps = channels_per_block >> 5;
@@ -1348,6 +1360,8 @@ __global__ void mambaSSMBwdNormActKernel(float* __restrict__ raw_out_to_g_normed
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (oc >= OutC) return;
 	const float raw_val = raw_out_to_g_normed[oc];
+	const float dy = grad_output[oc];
+	[[maybe_unused]] const float bias = biases[oc];
 	const int lane_id = threadIdx.x & 31;
 	const int warp_id = threadIdx.x >> 5;
 	float local_sq = raw_val * raw_val;
@@ -1364,12 +1378,7 @@ __global__ void mambaSSMBwdNormActKernel(float* __restrict__ raw_out_to_g_normed
 	}
 	__syncthreads();
 	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
-	const float u = fmaf(raw_val, inv_rms, biases[oc]);
-	const float dy = grad_output[oc];
-	float g_act = 0.0f;
-	if constexpr (activation_type == 0) g_act = dy;
-    else if constexpr (activation_type == 1) g_act = silu_grad(u, dy);
-    else g_act = sigmoid_grad(u, dy);
+	const float g_act = apply_activation_grad<act_type>(fmaf(raw_val, inv_rms, bias), dy);
 	grad_biases[oc] = g_act;
 	raw_out_to_g_normed[oc] = g_act * inv_rms;
 }

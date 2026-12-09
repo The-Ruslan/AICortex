@@ -40,11 +40,11 @@ public:
 			const int local_pipo_db_num_groups = local_pipo_db >> 5;
 			if (*pipo_db < local_pipo_db) *pipo_db = local_pipo_db;
 			if (*pipo_db_num_groups < local_pipo_db_num_groups) *pipo_db_num_groups = local_pipo_db_num_groups;
-			conv_layers.push_back(std::make_unique<ConvLayer>(in_channels, middle_channels, i < 16 ? i : 16, i < 16 ? i : 16, i, max_output_dim, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, false));
+			conv_layers.push_back(std::make_unique<ConvLayer>(in_channels, middle_channels, i < 16 ? i : 16, i < 16 ? i : 16, i, max_output_dim, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::Silu));
 			in_channels = middle_channels;
 			middle_channels = in_channels << 2;
 		}
-		evaluator = std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, 0, 8.8f);
+		evaluator = std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::None, 8.3f, 0.005f);
     }
 	void initData(bool isLoaded, std::string dir_path, uint8_t*& current_dev_main_ptr, uint8_t*& current_host_main_ptr, uint8_t*& dev_side_ptr_weights, uint8_t*& dev_side_ptr_biases, int total_size_grad_weights, int total_size_grad_biases, uint8_t*& dev_main_ptr_buffer_a, uint8_t*& dev_main_ptr_buffer_a_scales, uint8_t*& dev_main_ptr_buffer_b, uint8_t*& dev_main_ptr_buffer_b_scales, uint8_t*& dev_main_ptr_grad_buffer_a)
 	{

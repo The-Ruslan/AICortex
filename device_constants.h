@@ -39,6 +39,21 @@ using unique_stream = std::unique_ptr<std::remove_pointer_t<cudaStream_t>, CudaS
 
 inline size_t align16(size_t bytes) { return (bytes + 15) & ~15; };
 
+enum class E_ActivationType : uint8_t { None, Silu, Sigmoid, SmoothSilu };
+
+template <typename Func>
+inline void dispatch_activation(E_ActivationType act_type, Func&& f)
+{
+	switch (act_type)
+	{
+		case E_ActivationType::None: f(std::integral_constant<E_ActivationType, E_ActivationType::None>{}); break;
+		case E_ActivationType::Silu: f(std::integral_constant<E_ActivationType, E_ActivationType::Silu>{}); break;
+		case E_ActivationType::Sigmoid: f(std::integral_constant<E_ActivationType, E_ActivationType::Sigmoid>{}); break;
+		case E_ActivationType::SmoothSilu: f(std::integral_constant<E_ActivationType, E_ActivationType::SmoothSilu>{}); break;
+		default: throw std::runtime_error("Unsupported activation type");
+	}
+};
+
 template <typename T>
 struct SquareOp
 {

@@ -334,7 +334,6 @@ int main()
 				std::cout << " [NOTE]\n";
 				std::cout << "  * AI-powered development.\n";
 				std::cout << "  * Written by AI, saved from a disaster by a human enthusiast.\n";
-				std::cout << "  * Core rewritten globally about 5 times. LoL.\n";
 				std::cout << "================================================================\n";
 				option = "";
 				break;

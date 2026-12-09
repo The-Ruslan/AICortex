@@ -26,15 +26,15 @@ public:
 	}
 	MambaBlock(int input_channels, int output_channels, cudaStream_t stream_fwd, int* total_size_grad_weights, int* total_size_grad_biases,
 			   float survival_probability, float res_factor, cudaStream_t stream_bwd, float learning_rate, float penalty,
-			   size_t* total_mem_main_device, size_t* total_mem_main_host, size_t* total_learnable_data, size_t* total_learnable_data_count, int activation_type = 2) :
+			   size_t* total_mem_main_device, size_t* total_mem_main_host, size_t* total_learnable_data, size_t* total_learnable_data_count, E_ActivationType activation_type, float base_a_re, float base_a_im) :
 		in_channels(input_channels), out_channels(output_channels),
 		stream_forward(stream_fwd), stream_backward(stream_bwd),
 		survival_prob_inv(1.0f / survival_probability), residual_factor(res_factor)
     {
 		mamba_layers.reserve(3);
-		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, in_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, 1, 7.8f));
-		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, in_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, 1, 10.1f));
-		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, activation_type, 11.1f));
+		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, in_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, E_ActivationType::Silu, base_a_re - 1.3f, base_a_im * 1.3f));
+		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, in_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, E_ActivationType::Silu, base_a_re, base_a_im));
+		mamba_layers.push_back(std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learning_rate, penalty, total_mem_main_device, total_mem_main_host, total_learnable_data, total_learnable_data_count, activation_type, base_a_re + 1.3f, base_a_im * 0.7f));
 	}
 	void initData(bool isLoaded, std::string dir_path, uint8_t*& current_dev_main_ptr, uint8_t*& current_host_main_ptr, uint8_t*& dev_side_ptr, uint8_t*& dev_side_ptr_weights, uint8_t*& dev_side_ptr_biases, bool is_in_inference, float**& meta_adapted_data, size_t*& meta_adapted_offsets, uint8_t*& dev_side_ptr_grad_buffer_a, uint8_t*& dev_side_ptr_grad_residual, uint8_t*& dev_main_ptr_buffer_a, uint8_t*& dev_main_ptr_buffer_a_scales, uint8_t*& dev_main_ptr_buffer_b, uint8_t*& dev_main_ptr_buffer_b_scales, int pipo_db_num_groups, int total_size_grad_weights, int total_size_grad_biases)
 	{
