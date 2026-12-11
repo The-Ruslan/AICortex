@@ -78,11 +78,11 @@ __device__ __forceinline__ float2 extract_ints4(uint32_t packed_u32, int pair_id
 }
 __device__ __forceinline__ int32_t extract_int4(uint32_t packed_u32, int element_idx) { return bfe_signed(packed_u32, element_idx << 2, 4); }
 __device__ __forceinline__ int8_t quantize_scale(float scale) { return static_cast<int8_t>(__float2int_rn(fmaxf(quant_scale_min, fminf(quant_scale_max, __log2f(scale))))); }
-__device__ __forceinline__ float dequantize_scale(int8_t s_quant) { return fmaxf(exp2f(static_cast<float>(s_quant)) * (1.0f / quant_int4_max), epsilon); }
-__device__ __forceinline__ int32_t quantize_scalar_to_int4(float scalar, float inv_out_scale) { return max(-8, min(static_cast<int>(quant_int4_max), __float2int_rn(scalar * inv_out_scale))) & 0xF; }
+__device__ __forceinline__ float dequantize_scale(int8_t s_quant) { return fmaxf(exp2f(static_cast<float>(s_quant)) * (1.0f / quant_max), epsilon); }
+__device__ __forceinline__ int32_t quantize_scalar_to_int4(float scalar, float inv_out_scale) { return max(-8, min(static_cast<int>(quant_max), __float2int_rn(scalar * inv_out_scale))) & 0xF; }
 __device__ __forceinline__ int32_t quantize_scalar_to_int4_stochastic(float scalar, float inv_out_scale, int element_idx = 0)
 {
-	const float scaled = fmaxf(-8.0f, fminf(quant_int4_max, scalar * inv_out_scale));
+	const float scaled = fmaxf(-8.0f, fminf(quant_max, scalar * inv_out_scale));
 	const int32_t floor_val_int = __float2int_rd(scaled);
 	return (floor_val_int + (getFastRandomFloatBoundedUniform(generateUniqueSeed(element_idx), 1.0f) < scaled - __int2float_rd(floor_val_int))) & 0xF;
 }
@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(gpu_block_threads, 4) quantizeKernel(const T* 
 	for (int i = 0; i < 32; ++i) abs_max = fmaxf(abs_max, fabsf(static_cast<float>(local_data[i])));
 	const float scale = abs_max < epsilon ? 1.0f : abs_max;
 	scales[idx] = quantize_scale(scale);
-	const float inv_scale = quant_int4_max * __frcp_rn(scale);
+	const float inv_scale = quant_max * __frcp_rn(scale);
 	uint32_t out_words[4] = {};
 	if constexpr (!disable_stochastic)
 	{
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(gpu_block_threads, 4) quantizeNCHWtoNHWCKernel
 		#pragma unroll
 		for (int offset = 16; offset > 0; offset >>= 1) abs_val = fmaxf(abs_val, __shfl_xor_sync(0xFFFFFFFF, abs_val, offset));
 		const float scale = abs_val < epsilon ? 1.0f : abs_val;
-		const float inv_scale = quant_int4_max * __frcp_rn(scale);
+		const float inv_scale = quant_max * __frcp_rn(scale);
 		int32_t q_val;
 		if constexpr (!disable_stochastic) q_val = quantize_scalar_to_int4_stochastic(my_val, inv_scale, generateUniqueSeed(spatial_size * channels + global_sp * channels + base_ch + lane_id + seed));
 		else q_val = quantize_scalar_to_int4(my_val, inv_scale);
@@ -230,11 +230,11 @@ __global__ void __launch_bounds__(gpu_block_threads, 4) quantizeNCHWtoNHWCKernel
 	}
 }
 template <int dummy = 0>
-__global__ void __launch_bounds__(gpu_block_threads, 4) updateParamsKernel(float* __restrict__ data, const float* __restrict__ grad, int size, float grad_norm_factor, float learning_rate, float penalty)
+__global__ void __launch_bounds__(gpu_block_threads, 4) updateParamsKernel(float* __restrict__ data, const float* __restrict__ grad, int size, float grad_norm_factor, float learning_rate, float penalty, int no_penalty_start = -1, int no_penalty_end = -1)
 {
 	constexpr int elements_per_uint4 = sizeof(uint4) / sizeof(float);
 	const float c_grad = -learning_rate * grad_norm_factor;
-	const float c_data = fmaf(-learning_rate, penalty, 1.0f);
+	const float c_data_default = fmaf(-learning_rate, penalty, 1.0f);
 	const uint4* __restrict__ grad_v4 = reinterpret_cast<const uint4*>(grad);
 	uint4* __restrict__ data_v4 = reinterpret_cast<uint4*>(data);
 	const int size_v4 = size / elements_per_uint4;
@@ -245,8 +245,14 @@ __global__ void __launch_bounds__(gpu_block_threads, 4) updateParamsKernel(float
 		float local_d[elements_per_uint4], local_g[elements_per_uint4];
 		*reinterpret_cast<uint4*>(local_d) = data_v4[v_idx];
 		*reinterpret_cast<uint4*>(local_g) = grad_v4[v_idx];
+		const int base_idx = v_idx * elements_per_uint4;
 		#pragma unroll
-		for (int i = 0; i < elements_per_uint4; ++i) local_d[i] = fmaf(local_g[i], c_grad, local_d[i] * c_data);
+		for (int i = 0; i < elements_per_uint4; ++i)
+		{
+			const int idx = base_idx + i;
+			const float c_data = idx >= no_penalty_start && idx < no_penalty_end ? 1.0f : c_data_default;
+			local_d[i] = fmaf(local_g[i], c_grad, local_d[i] * c_data);
+		}
 		data_v4[v_idx] = *reinterpret_cast<uint4*>(local_d);
 	}
 }
@@ -308,7 +314,7 @@ __global__ void convPointwiseFwdKernel(const uint32_t* __restrict__ input, const
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
 	const float out_scale = group_max < epsilon ? 1.0f : group_max;
 	const int lane_id_v8 = lane_id & 7;
-	uint32_t val = quantize_scalar_to_int4(activated_acc, quant_int4_max * __frcp_rn(out_scale)) << (lane_id_v8 << 2);
+	uint32_t val = quantize_scalar_to_int4(activated_acc, quant_max * __frcp_rn(out_scale)) << (lane_id_v8 << 2);
 	#pragma unroll
 	for (int i = 4; i > 0; i >>= 1) val |= __shfl_down_sync(0xFFFFFFFF, val, i);
 	const int spatial_idx_out_base = blockIdx.x * (OutC >> 3);
@@ -626,7 +632,7 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
 	const float out_scale = group_max < epsilon ? 1.0f : group_max;
 	const int lane_id_v8 = lane_id & 7;
-	uint32_t val = quantize_scalar_to_int4(activated_acc, quant_int4_max * __frcp_rn(out_scale)) << (lane_id_v8 << 2);
+	uint32_t val = quantize_scalar_to_int4(activated_acc, quant_max * __frcp_rn(out_scale)) << (lane_id_v8 << 2);
 	#pragma unroll
 	for (int i = 4; i > 0; i >>= 1) val |= __shfl_down_sync(0xFFFFFFFF, val, i);
 	const int spatial_idx_out_base = blockIdx.x * (OutC >> 3);
@@ -908,7 +914,7 @@ __global__ void convDepthwiseFwdKernel(const uint32_t* __restrict__ input, const
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
 	const float out_scale = group_max < epsilon ? 1.0f : group_max;
-	uint32_t val = static_cast<uint32_t>(quantize_scalar_to_int4(acc, quant_int4_max * __frcp_rn(out_scale))) << (shift << 2);
+	uint32_t val = static_cast<uint32_t>(quantize_scalar_to_int4(acc, quant_max * __frcp_rn(out_scale))) << (shift << 2);
 	#pragma unroll
 	for (int i = 1; i < 8; i <<= 1) val |= __shfl_down_sync(0xFFFFFFFF, val, i);
 	if (shift == 0) output[blockIdx.x * u32_stride_in + (group_idx << 2) + (lane_id >> 3)] = val;
@@ -1087,7 +1093,7 @@ __global__ void __launch_bounds__(threads_per_block, 4) residualAddFwdKernel(con
 	}
 	__syncthreads();
 	const float out_scale = smem_warps[0] < epsilon ? 1.0f : smem_warps[0];
-	const float inv_out_scale = quant_int4_max * __frcp_rn(out_scale);
+	const float inv_out_scale = quant_max * __frcp_rn(out_scale);
 	uint4* __restrict__ output_v4_ptr = reinterpret_cast<uint4*>(output + s_idx * num_u32);
 	for (int v_idx = threadIdx.x; v_idx < num_groups; v_idx += threads_per_block)
 	{

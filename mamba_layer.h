@@ -39,7 +39,7 @@ public:
 				}
 			}
 		}
-		const size_t off_A_re = d_inner + (d_inner << 5) + h_states_size + h_states_size, off_A_im = off_A_re + h_states_size;
+		const size_t off_A_re = d_inner + (d_inner << 5) + (h_states_size << 1), off_A_im = off_A_re + h_states_size;
 		master_weights.for_each_n(h_states_size, MambaWeightsAreOP<float>{master_weights.data() + off_A_re, base_a_re}, 0);
 		master_weights.fill(off_A_im, off_A_im + h_states_size, base_a_im, 0);
 		LAUNCH_KERNEL(quantizeKernel<>, (num_groups + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, 0, master_weights.data(), weights.data(), weight_scales.data(), real_size_weight, real_size_weight);
@@ -181,7 +181,8 @@ public:
 			const float norm = sqrtf(sum_sq + epsilon);
 			return norm > 1.0f ? 1.0f / norm : 1.0f;
 		};
-		LAUNCH_KERNEL(updateParamsKernel<>, (real_size_weight + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_backward, master_weights.data(), grad_weights.data(), real_size_weight, clip_op(sum_sq_w), learning_rate, f_penalty);
+		const int off_A_start = d_inner + (d_inner << 5) + (h_states_size << 1), off_A_end = off_A_start + (h_states_size << 1);
+		LAUNCH_KERNEL(updateParamsKernel<>, (real_size_weight + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_backward, master_weights.data(), grad_weights.data(), real_size_weight, clip_op(sum_sq_w), learning_rate, f_penalty, off_A_start, off_A_end);
 		LAUNCH_KERNEL(updateParamsKernel<>, (out_channels + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_backward, biases.data(), grad_biases.data(), out_channels, clip_op(sum_sq_b), learning_rate, 0.0f);
 		LAUNCH_KERNEL(quantizeKernel<>, (num_groups + gpu_block_threads - 1) / gpu_block_threads, gpu_block_threads, 0, stream_backward, master_weights.data(), weights.data(), weight_scales.data(), real_size_weight, real_size_weight);
 	}

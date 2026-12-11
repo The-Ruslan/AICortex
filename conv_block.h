@@ -91,7 +91,7 @@ public:
 		auto* __restrict__ raw_target = grad_input_output.data();
 		const auto* __restrict__ raw_a = grad_buffer_b.data();
 		constexpr int elements_per_uint4 = sizeof(uint4) / sizeof(float);
-		grad_input_output.for_each_n(in_channels * dimension_in * dimension_in / elements_per_uint4, [raw_target, raw_a] __device__ (size_t i) 
+		grad_input_output.for_each_n(in_channels * dimension_in * dimension_in / elements_per_uint4, [raw_target, raw_a] __device__ (size_t i)
 		{
 			const size_t offset = i * elements_per_uint4;
 			float local_target[elements_per_uint4], local_a[elements_per_uint4];
