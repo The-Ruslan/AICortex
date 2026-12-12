@@ -215,7 +215,7 @@ private:
 		addExpThread = std::thread([this]()
 		{
 			checkCudaError(cudaSetDevice(0));
-			bool ema_initialized = false, has_last_score = false;
+			bool ema_initialized = false;
 			float ema_mean = 0.0f, ema_variance = 1.0f, last_score = fminimum;
 			constexpr float EMA_ALPHA = 0.05f, PEAK_Z_THRESHOLD = 1.8f;
 			while (true)
@@ -231,13 +231,13 @@ private:
 					critic->forward(exp.blocks_data.data(), exp.blocks_data_scales.data());
 					const float triggered_score = isScored.load(std::memory_order_acquire);
 					const float real_score = triggered_score > fminimum ? triggered_score : critic->get_score_output(0);
-					if (has_last_score && hall_of_shame) hall_of_shame->addEntry(exp, mamba_block->get_output(), last_score, real_score, stream_exp.get());
-					else has_last_score = true;
+					const bool hos_update = last_score > fminimum && hall_of_shame;
+					if (hos_update) hall_of_shame->addEntry(exp, mamba_block->get_output(), last_score, real_score, stream_exp.get());
 					exp_add = false;
 					ready_to_receive_exp = false;
 					cv_exp.notify_all();
 					last_score = real_score;
-					if (hall_of_shame) hall_of_shame->updateEntries(stream_exp.get());
+					if (hos_update) hall_of_shame->updateEntries(stream_exp.get());
 					if (work_mode.load(std::memory_order_acquire) != E_Workmode::TRAIN_BY_USER_CRITIC_ONLY && work_mode.load(std::memory_order_acquire) != E_Workmode::TRAIN_BY_USER_EVALUATE_BY_USER)
 					{
 						if (!ema_initialized)
@@ -274,7 +274,9 @@ private:
 		score = fmaf(entropy_sum, fmaxf(0.001f, 0.01f * powf(0.999f, static_cast<float>(epoch))), score) * score_gamma;
 		grad_output.for_each_n(grad_output.size(), BackwardStepOP<>{grad_output.data(), mamba_block->get_output().data(), action_ptr.data(), score}, stream_backward.get());
 		mamba_block->backward(grad_output.data(), exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), grad_input);
-		for (int i = static_cast<int>(conv_blocks.size()) - 1; i > -1; i--) conv_blocks[i]->backward(grad_input, blocks_data.data() + i * (blocks_data.size() / conv_blocks.size()), blocks_data_scales.data() + i * (blocks_data_scales.size() / conv_blocks.size()), exp.stochasticDepth[i]);
+		const size_t data_stride = blocks_data.size() / conv_blocks.size();
+		const size_t scales_stride = blocks_data_scales.size() / conv_blocks.size();
+		for (int i = static_cast<int>(conv_blocks.size()) - 1; i > -1; i--) conv_blocks[i]->backward(grad_input, blocks_data.data() + i * data_stride, blocks_data_scales.data() + i * scales_stride, exp.stochasticDepth[i]);
 		patcher->backward(grad_input.data(), exp.blocks_data.data(), exp.blocks_data_scales.data(), grad_input.data());
 		checkCudaError(cudaStreamSynchronize(stream_backward.get()));
 	}
@@ -343,11 +345,13 @@ private:
 		*/
 		patcher->forward(exp.blocks_data.data(), exp.blocks_data_scales.data(), blocks_data.data(), blocks_data_scales.data());
 		const float inv_conv_blocks_size = 1.0f / conv_blocks.size();
+		const size_t data_stride = blocks_data.size() / conv_blocks.size();
+		const size_t scales_stride = blocks_data_scales.size() / conv_blocks.size();
 		for (int i = 0; i < conv_blocks.size(); i++)
 		{
 			if (!meta_forward) exp.stochasticDepth[i] = get_gen_value(1.0f - i * 0.5f * inv_conv_blocks_size);
 			const bool final_block = i == conv_blocks.size() - 1;
-			conv_blocks[i]->forward(blocks_data.data() + i * (blocks_data.size() / conv_blocks.size()), blocks_data_scales.data() + i * (blocks_data_scales.size() / conv_blocks.size()), final_block ? exp.visaud_fwd.data() : blocks_data.data() + (i + 1) * (blocks_data.size() / conv_blocks.size()), final_block ? exp.visaud_fwd_scales.data() : blocks_data_scales.data() + (i + 1) * (blocks_data_scales.size() / conv_blocks.size()), true, exp.stochasticDepth[i]);
+			conv_blocks[i]->forward(blocks_data.data() + i * data_stride, blocks_data_scales.data() + i * scales_stride, final_block ? exp.visaud_fwd.data() : blocks_data.data() + (i + 1) * data_stride, final_block ? exp.visaud_fwd_scales.data() : blocks_data_scales.data() + (i + 1) * scales_stride, true, exp.stochasticDepth[i]);
 		}
 		mamba_block->forward(exp.visaud_fwd.data(), exp.visaud_fwd_scales.data(), true, add_seed);
 		/*
@@ -422,7 +426,7 @@ private:
 					if (inner_step == 0) final_shame_score += shame_exp->shame_score;
 					if (inner_step == 4) shame_exp->shame_score = fminimum;
 				}
-				performBackwardStep(final_shame_score / meta_seq_len * score * (1.0f / shame_experiences[start_idx + meta_seq_len - 1]->past_pass_count), epoch);
+				performBackwardStep(final_shame_score * (1.0f / meta_seq_len) * score * (1.0f / shame_experiences[start_idx + meta_seq_len - 1]->past_pass_count), epoch);
 			}
 			meta_adapted_data.for_each_n(meta_adapted_data.size(), BackwardMetaOP<>{meta_gradient_sum.data(), meta_adapted_data.data(), meta_backup_data.data(), meta_global_offsets.data(), meta_adapted_offsets.data(), final_shame_score}, stream_backward.get());
 			if ((seq_idx & 3) == 3)
@@ -431,7 +435,11 @@ private:
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			}
 		}
-		const float meta_lr_inv = -(0.01f - 1.0f / (1.0f + std::expf(-0.001f * (epoch - 2000))) * (0.01f - 0.003f));
+		constexpr float meta_lr_start = 0.01f;
+		constexpr float meta_lr_end = 0.003f;
+		constexpr float meta_decay_steps = 250.0f;
+		const float cosine_decay = std::fmaf(std::cosf(3.14159265f * std::min(1.0f, epoch / meta_decay_steps)), 0.5f, 0.5f);
+		const float meta_lr_inv = -std::fmaf(meta_lr_start - meta_lr_end, cosine_decay, meta_lr_end);
 		meta_adapted_data.for_each_n(meta_adapted_data.size(), BackwardScaleOP<>{meta_adapted_data.data(), meta_gradient_sum.data(), meta_global_offsets.data(), meta_adapted_offsets.data(), 1.0f / num_sequences, meta_lr_inv}, stream_backward.get());
 	}
 	void performBackwardStandard(float score, int epoch)
@@ -454,7 +462,7 @@ private:
 				final_shame_score += shame_exp->shame_score;
 				shame_exp->shame_score = fminimum;
 			}
-			performBackwardStep(final_shame_score / meta_seq_len * score * (1.0f / shame_experiences[start_idx + meta_seq_len - 1]->past_pass_count), epoch);
+			performBackwardStep(final_shame_score * (1.0f / meta_seq_len) * score * (1.0f / shame_experiences[start_idx + meta_seq_len - 1]->past_pass_count), epoch);
 			if ((seq_idx & 3) == 3)
 			{
 				checkCudaError(cudaStreamSynchronize(stream_backward.get()));
