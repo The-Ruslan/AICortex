@@ -129,7 +129,7 @@ public:
 			}
 			#undef LAUNCH_CONV_FWD_KERNEL
 		}
-		else if ((kernel_size & 1) == 0)
+		else if (kernel_size > 1)
 		{
 			dim3 grid(dimension_out * dimension_out, (out_channels + gpu_block_threads - 1) / gpu_block_threads);
 			#define LAUNCH_CONV_DENSE_FWD_KERNEL(ACTIVATION, K_SIZE) \
@@ -141,8 +141,11 @@ public:
 				{
 					case 2:  LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 2); break;
 					case 4:  LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 4); break;
+					case 6:  LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 6); break;
 					case 8:  LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 8); break;
+					case 10: LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 10); break;
 					case 16: LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 16); break;
+					case 18: LAUNCH_CONV_DENSE_FWD_KERNEL(ACT, 18); break;
 					default: throw std::runtime_error("Unsupported kernel size: " + std::to_string(kernel_size)); break;
 				}
 			});
@@ -160,6 +163,8 @@ public:
 	}
 	void backward(const float* grad_output, const uint32_t* input, const int8_t* input_scales, float* grad_input)
 	{
+		const bool is_grad_input_nullptr = grad_input == nullptr;
+		if (!is_grad_input_nullptr) checkCudaError(cudaMemsetAsync(grad_input, 0, dimension_in * dimension_in * in_channels * sizeof(float), stream_backward));
 		if (is_dw)
 		{
 			dim3 grid_b((in_channels + gpu_block_threads - 1) / gpu_block_threads);
@@ -168,7 +173,7 @@ public:
 			dim3 grid_i(dimension_in * dimension_in, grid_b.x);
 			#define LAUNCH_CONV_BWD_KERNEL(K_SIZE) \
 				LAUNCH_KERNEL(convDepthwiseBwdGradWeightKernel<K_SIZE>, grid_w, gpu_block_threads, 0, stream_backward, input, input_scales, grad_output, grad_weights.data(), in_channels, dimension_in, dimension_out, stride); \
-				LAUNCH_KERNEL(convDepthwiseBwdGradInputKernel<K_SIZE>, grid_i, gpu_block_threads, 0, stream_backward, grad_output, master_weights.data(), grad_input, in_channels, dimension_in, dimension_out, stride)
+				if (!is_grad_input_nullptr) LAUNCH_KERNEL(convDepthwiseBwdGradInputKernel<K_SIZE>, grid_i, gpu_block_threads, 0, stream_backward, grad_output, master_weights.data(), grad_input, in_channels, dimension_in, dimension_out, stride)
 			switch (kernel_size)
 			{
 				case 3:  LAUNCH_CONV_BWD_KERNEL(3); break;
@@ -178,7 +183,7 @@ public:
 			}
 			#undef LAUNCH_CONV_BWD_KERNEL
 		}
-		else if ((kernel_size & 1) == 0)
+		else if (kernel_size > 1)
 		{
 			dim3 grid_b((out_channels + gpu_block_threads - 1) / gpu_block_threads);
 			dim3 grid_w((out_channels + gpu_block_threads - 1) / gpu_block_threads, in_channels);
@@ -186,7 +191,7 @@ public:
 			#define LAUNCH_CONV_DENSE_BWD_KERNEL(ACTIVATION, K_SIZE) \
 				LAUNCH_KERNEL((convDenseBwdGradBiasKernel<ACTIVATION, K_SIZE>), grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
 				LAUNCH_KERNEL((convDenseBwdGradWeightKernel<ACTIVATION, K_SIZE>), grid_w, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_weights.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
-				LAUNCH_KERNEL((convDenseBwdGradInputKernel<ACTIVATION, K_SIZE>), grid_i, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels, dimension_in, dimension_out, stride)
+				if (!is_grad_input_nullptr) LAUNCH_KERNEL((convDenseBwdGradInputKernel<ACTIVATION, K_SIZE>), grid_i, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels, dimension_in, dimension_out, stride)
 			dispatch_activation(activation_type, [&](auto act_tag)
 			{
 				constexpr E_ActivationType ACT = decltype(act_tag)::value;
@@ -194,8 +199,11 @@ public:
 				{
 					case 2:  LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 2); break;
 					case 4:  LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 4); break;
+					case 6:  LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 6); break;
 					case 8:  LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 8); break;
+					case 10: LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 10); break;
 					case 16: LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 16); break;
+					case 18: LAUNCH_CONV_DENSE_BWD_KERNEL(ACT, 18); break;
 					default: throw std::runtime_error("Unsupported kernel size: " + std::to_string(kernel_size)); break;
 				}
 			});
@@ -212,7 +220,7 @@ public:
 				constexpr E_ActivationType ACT = decltype(act_tag)::value;
 				LAUNCH_KERNEL(convPointwiseBwdGradBiasKernel<ACT>, grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), in_channels, out_channels, dimension_out * dimension_out);
 				LAUNCH_KERNEL(convPointwiseBwdGradWeightKernel<ACT>, grid_w, block_w, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_weights.data(), in_channels, out_channels, dimension_out * dimension_out);
-				LAUNCH_KERNEL(convPointwiseBwdGradInputKernel<ACT>, grid_in, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels);
+				if (!is_grad_input_nullptr) LAUNCH_KERNEL(convPointwiseBwdGradInputKernel<ACT>, grid_in, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels);
 			});
 		}
 		const float sum_sq_w = grad_weights.transform_reduce<float>(SquareOp<float>{}, real_size_weight, stream_backward);

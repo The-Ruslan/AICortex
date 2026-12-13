@@ -228,7 +228,17 @@ private:
 				}
 				if (exp_is_dirty.exchange(false, std::memory_order_acq_rel))
 				{
+					/*
+					checkCudaError(cudaStreamSynchronize(stream_exp.get()));
+					checkCudaError(cudaStreamSynchronize(stream_forward.get()));
+					const auto frame_start = std::chrono::high_resolution_clock::now();
+					*/
 					critic->forward(exp.blocks_data.data(), exp.blocks_data_scales.data());
+					/*
+					checkCudaError(cudaStreamSynchronize(stream_exp.get()));
+					const auto frame_end = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - frame_start);
+					std::cout << "[SYSTEM LOG] Run exp pass has finished for " << frame_end.count() << " ms." << std::endl;
+					*/
 					const float triggered_score = isScored.load(std::memory_order_acquire);
 					const float real_score = triggered_score > fminimum ? triggered_score : critic->get_score_output(0);
 					const bool hos_update = last_score > fminimum && hall_of_shame;
@@ -255,6 +265,11 @@ private:
 							if (trigger_backward) isScored.store(real_score, std::memory_order_release);
 						}
 					}
+					/*
+					checkCudaError(cudaStreamSynchronize(stream_exp.get()));
+					const auto frame_end = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - frame_start);
+					std::cout << "[SYSTEM LOG] Run exp pass has finished for " << frame_end.count() << " ms." << std::endl;
+					*/
 				}
 				else
 				{
@@ -277,7 +292,7 @@ private:
 		const size_t data_stride = blocks_data.size() / conv_blocks.size();
 		const size_t scales_stride = blocks_data_scales.size() / conv_blocks.size();
 		for (int i = static_cast<int>(conv_blocks.size()) - 1; i > -1; i--) conv_blocks[i]->backward(grad_input, blocks_data.data() + i * data_stride, blocks_data_scales.data() + i * scales_stride, exp.stochasticDepth[i]);
-		patcher->backward(grad_input.data(), exp.blocks_data.data(), exp.blocks_data_scales.data(), grad_input.data());
+		patcher->backward(grad_input.data(), exp.blocks_data.data(), exp.blocks_data_scales.data(), nullptr);
 		checkCudaError(cudaStreamSynchronize(stream_backward.get()));
 	}
 	void performInference()
@@ -357,7 +372,7 @@ private:
 		/*
 		checkCudaError(cudaStreamSynchronize(stream_forward.get()));
 		const auto frame_end = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - frame_start);
-		std::cout << "[SYSTEM LOG] Run pass has finished for " << frame_end.count() << " ms." << std::endl;
+		std::cout << "[SYSTEM LOG] Run fwd pass has finished for " << frame_end.count() << " ms." << std::endl;
 		*/
 		if (work_mode.load(std::memory_order_acquire) != E_Workmode::TRAIN_BY_SELF && !meta_forward)
 		{
@@ -598,6 +613,12 @@ public:
 		enabled_autosave_autoload(autosave_autoload_enabled),
 		keybinds(key_binds), learning_rate(learningRate)
 	{
+		constexpr int patch_output_channels = base_channels * patch_stride_shift;
+		constexpr int conv_block_depth = (31 - constexpr_clz(img_resolution)) + 1;
+		constexpr int conv_block_depth_patchified = conv_block_depth - patch_stride_shift;
+		constexpr float inv_depth = 1.0f / (conv_block_depth_patchified + 1);
+		constexpr float step_val = (penalty_first - penalty_last) / (conv_block_depth_patchified - 1);
+		constexpr float penalty_val = (-conv_block_depth_patchified + 1) * step_val + penalty_first;
 		cudaStream_t temp_stream_fwd, temp_stream_bwd, temp_stream_exp;
         checkCudaError(cudaStreamCreate(&temp_stream_fwd));
 		checkCudaError(cudaStreamCreate(&temp_stream_bwd));
@@ -605,27 +626,17 @@ public:
         stream_forward.reset(temp_stream_fwd);
 		stream_backward.reset(temp_stream_bwd);
 		stream_exp.reset(temp_stream_exp);
-		int dimension = img_resolution, dimension_old = dimension, total_size_grad_weights = 0, total_size_grad_biases = 0;
-		constexpr int patchified_subtractor = 2;
-		constexpr int conv_block_depth = (31 - constexpr_clz(img_resolution)) + 1;
-		constexpr int conv_block_depth_patchified = conv_block_depth - patchified_subtractor;
-		constexpr float inv_depth = 1.0f / (conv_block_depth_patchified + 1);
-		constexpr float step_val = (penalty_first - penalty_last) / (conv_block_depth_patchified - 1);
-		constexpr float penalty_val = (-conv_block_depth_patchified + 1) * step_val + penalty_first;
-		size_t total_device_bytes_main = 0, total_host_bytes_main = 0, total_device_bytes_side = 0, total_host_bytes_side = 0, w_bytes = 0, total_learnable_data = 0, total_learnable_data_count = 0;
-		int input_channels = base_channels;
 		conv_blocks.reserve(conv_block_depth_patchified);
 		exp.stochasticDepth.resize(conv_block_depth_patchified);
+		int dimension = img_resolution, dimension_old = dimension, total_size_grad_weights = 0, total_size_grad_biases = 0;
+		size_t total_device_bytes_main = 0, total_host_bytes_main = 0, total_device_bytes_side = 0, total_host_bytes_side = 0, w_bytes = 0, total_learnable_data = 0, total_learnable_data_count = 0;
+		dimension = dimension >> patch_stride_shift;
+		patcher = std::make_unique<ConvLayer>(base_channels, patch_output_channels, patch_kernel, patch_stride, dimension_old, dimension, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, stream_backward.get(), learning_rate, penalty_first, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::None);
+		dimension_old = dimension;
+		int input_channels = patch_output_channels;
+		for (int i = patch_stride_shift; i < conv_block_depth; ++i)
 		{
-			constexpr int output_channels = (static_cast<int>(base_channels + (final_channels - base_channels) * inv_depth * inv_depth * inv_depth + 0.5f) + 31) & ~31;
-			patcher = std::make_unique<ConvLayer>(input_channels, output_channels, 4, 4, dimension, dimension >> 2, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, stream_backward.get(), learning_rate, penalty_first, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::None);
-			dimension = dimension >> 2;
-			dimension_old = dimension;
-			input_channels = output_channels;
-		}
-		for (int i = patchified_subtractor; i < conv_block_depth; ++i)
-		{
-			const int stride = i == patchified_subtractor ? 1 : 2;
+			const int stride = i == patch_stride_shift ? 1 : 2;
 			dimension = stride == 2 ? dimension >> 1 : dimension;
 			const float progress_out = i * inv_depth;
 			const int output_channels = (static_cast<int>(base_channels + (final_channels - base_channels) * progress_out * progress_out * progress_out + 0.5f) + 31) & ~31;
@@ -639,11 +650,12 @@ public:
 			dimension_old = dimension;
 			input_channels = output_channels;
 		}
-		const int final_output_channels = static_cast<int>(keybinds.size()) + total_bits_mouse, final_output_channels_padded = (final_output_channels + 31) & ~31;
+		const int final_output_channels = static_cast<int>(keybinds.size()) + total_bits_mouse;
+		const int final_output_channels_padded = (final_output_channels + 31) & ~31;
 		const bool is_in_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE || work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE_ON_TRAIN;
 		const bool is_in_inference_on_inference = work_mode.load(std::memory_order_acquire) == E_Workmode::INFERENCE;
 		const bool is_in_inference_on_critic_only = work_mode.load(std::memory_order_acquire) == E_Workmode::TRAIN_BY_USER_CRITIC_ONLY;
-		mamba_block = std::make_unique<MambaBlock>(final_channels, final_output_channels_padded, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, 1.0f, 1.0f, stream_backward.get(), learning_rate, penalty_val, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::Sigmoid, 8.8f, 0.001f);
+		mamba_block = std::make_unique<MambaBlock>(input_channels, final_output_channels_padded, stream_forward.get(), &total_size_grad_weights, &total_size_grad_biases, 1.0f, 1.0f, stream_backward.get(), learning_rate, penalty_val, &total_device_bytes_main, &total_host_bytes_main, &total_learnable_data, &total_learnable_data_count, E_ActivationType::Sigmoid, 7.0f, 0.005f);
 		if (!is_in_inference && !is_in_inference_on_critic_only)
 		{
 			hall_of_shame = std::make_unique<HallOfShame>(exp_buffer_size_total);
@@ -803,7 +815,7 @@ public:
 				}
 			}
 			const auto frame_end = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - frame_start);
-			//std::cout << "[SYSTEM LOG] Run pass has finished for " << frame_end.count() << " ms." << std::endl;
+			//std::cout << "[SYSTEM LOG] Run full pass has finished for " << frame_end.count() << " ms." << std::endl;
 			if (frame_end < frame_rate) std::this_thread::sleep_for(frame_rate - frame_end);
 			else std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}

@@ -86,21 +86,22 @@ public:
 			conv_layers[2]->backward(grad_input_output.data(), buffer_b.data(), buffer_b_scales.data(), grad_buffer_b.data());
 			conv_layers[1]->backward(grad_buffer_b.data(), buffer_a.data(), buffer_a_scales.data(), grad_buffer_a.data());
 			conv_layers[0]->backward(grad_buffer_a.data(), input, input_scales, grad_input_output.data());
+			conv_layers[3]->backward(grad_residual.data(), input, input_scales, grad_buffer_b.data());
+			auto* __restrict__ raw_target = grad_input_output.data();
+			const auto* __restrict__ raw_a = grad_buffer_b.data();
+			constexpr int elements_per_uint4 = sizeof(uint4) / sizeof(float);
+			grad_input_output.for_each_n(in_channels * dimension_in * dimension_in / elements_per_uint4, [raw_target, raw_a] __device__ (size_t i)
+			{
+				const size_t offset = i * elements_per_uint4;
+				float local_target[elements_per_uint4], local_a[elements_per_uint4];
+				uint4* target_ptr = reinterpret_cast<uint4*>(raw_target + offset);
+				*reinterpret_cast<uint4*>(local_target) = *target_ptr;
+				*reinterpret_cast<uint4*>(local_a) = *reinterpret_cast<const uint4*>(raw_a + offset);
+				#pragma unroll
+				for (int j = 0; j < elements_per_uint4; ++j) local_target[j] += local_a[j];
+				*target_ptr = *reinterpret_cast<uint4*>(local_target);
+			}, stream_backward);
 		}
-		conv_layers[3]->backward(grad_residual.data(), input, input_scales, grad_buffer_b.data());
-		auto* __restrict__ raw_target = grad_input_output.data();
-		const auto* __restrict__ raw_a = grad_buffer_b.data();
-		constexpr int elements_per_uint4 = sizeof(uint4) / sizeof(float);
-		grad_input_output.for_each_n(in_channels * dimension_in * dimension_in / elements_per_uint4, [raw_target, raw_a] __device__ (size_t i)
-		{
-			const size_t offset = i * elements_per_uint4;
-			float local_target[elements_per_uint4], local_a[elements_per_uint4];
-			uint4* target_ptr = reinterpret_cast<uint4*>(raw_target + offset);
-			*reinterpret_cast<uint4*>(local_target) = *target_ptr;
-			*reinterpret_cast<uint4*>(local_a) = *reinterpret_cast<const uint4*>(raw_a + offset);
-			#pragma unroll
-			for (int j = 0; j < elements_per_uint4; ++j) local_target[j] += local_a[j];
-			*target_ptr = *reinterpret_cast<uint4*>(local_target);
-		}, stream_backward);
+		else conv_layers[3]->backward(grad_residual.data(), input, input_scales, grad_input_output.data());
 	}
 };

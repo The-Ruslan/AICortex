@@ -307,8 +307,9 @@ __global__ void convPointwiseFwdKernel(const uint32_t* __restrict__ input, const
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int min_chunk_outc = min(OutC - blockIdx.y * channels_per_block, channels_per_block);
 	__syncthreads();
-	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc));
+	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon)), activated_acc));
 	float group_max = fabsf(activated_acc);
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
@@ -380,8 +381,9 @@ __global__ void convPointwiseBwdGradInputKernel(const uint32_t* __restrict__ inp
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int min_chunk_outc = min(OutC - blockIdx.y * channels_per_block, channels_per_block);
 	__syncthreads();
-	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
+	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon));
 	smem_dy_normed[threadIdx.x] = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 	const int block_base_dim = blockIdx.x * InC;
 	__syncthreads();
@@ -416,9 +418,9 @@ __global__ void convPointwiseBwdGradWeightKernel(const uint32_t* __restrict__ in
 	__shared__ float smem_in[dim_block_pw_bwd_gw_size][dim_block_pw_bwd_gw_size + 1];
 	__shared__ float smem_grad_out[dim_block_pw_bwd_gw_size][dim_block_pw_bwd_gw_size + 1];
 	__shared__ float smem_chunk_sq[pixels_per_substep][chunks_per_norm];
-	float sum[4] = {};
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC - norm_group_base, channels_per_block)));
 	[[maybe_unused]] const float norm_bias = norm_outc < OutC ? biases[norm_outc] : 0.0f;
+	float sum[4] = {};
 	for (int p_base = 0; p_base < NHW; p_base += dim_block_pw_bwd_gw_size)
 	{
 		const int p_in = p_base + threadIdx.y;
@@ -504,7 +506,8 @@ template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void convPointwiseBwdGradBiasKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int InC, int OutC, int NHW)
 {
 	constexpr int warps = channels_per_block >> 5;
-	const int outc = blockIdx.x * channels_per_block + threadIdx.x;
+	const int block_base_outc = blockIdx.x * channels_per_block;
+	const int outc = block_base_outc + threadIdx.x;
 	__shared__ float smem_warps[warps];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (outc >= OutC) return;
@@ -513,7 +516,7 @@ __global__ void convPointwiseBwdGradBiasKernel(const uint32_t* __restrict__ inpu
 	const int outc_groups = outc * groups_per_in;
 	float bias_grad_accumulator = 0.0f;
 	[[maybe_unused]] const float bias = biases[outc];
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC - block_base_outc, channels_per_block)));
 	for (int p = 0; p < NHW; ++p)
 	{
 		const int spatial_groups = p * groups_per_in;
@@ -576,7 +579,7 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 	__shared__ float smem_warps[warps];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (outc >= OutC) return;
-	const int padding = kernel_size == stride ? 0 : (kernel_size - 1) >> 1;
+	const int padding = kernel_size > stride ? ((kernel_size - stride + 1) >> 1) : 0;
 	const int h_in_start = blockIdx.x / Dimension_out * stride - padding;
 	const int w_in_start = (blockIdx.x & (Dimension_out - 1)) * stride - padding;
 	const int groups_per_in = InC >> 5;
@@ -625,8 +628,9 @@ __global__ void convDenseFwdKernel(const uint32_t* __restrict__ input, const uin
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int min_chunk_outc = min(OutC - blockIdx.y * channels_per_block, channels_per_block);
 	__syncthreads();
-	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon)), activated_acc));
+	activated_acc = apply_activation<act_type>(fmaf(acc, __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon)), activated_acc));
 	float group_max = fabsf(activated_acc);
 	#pragma unroll
 	for (int offset = 16; offset > 0; offset >>= 1) group_max = fmaxf(group_max, __shfl_xor_sync(0xFFFFFFFF, group_max, offset));
@@ -647,7 +651,7 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 	__shared__ float smem_warps[warps], smem_dy_normed[channels_per_block];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (outc >= OutC) return;
-	const int padding = kernel_size == stride ? 0 : (kernel_size - 1) >> 1;
+	const int padding = kernel_size > stride ? ((kernel_size - stride + 1) >> 1) : 0;
 	const int lane_id = threadIdx.x & 31;
 	const int warp_id = threadIdx.x >> 5;
 	const int h_in_start = blockIdx.x / Dimension_out * stride - padding;
@@ -698,11 +702,12 @@ __global__ void convDenseBwdGradInputKernel(const uint32_t* __restrict__ input, 
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int block_base_outc = blockIdx.y * channels_per_block;
+	const int min_chunk_outc = min(OutC - block_base_outc, channels_per_block);
 	__syncthreads();
-	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
+	const float inv_rms = __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon));
 	smem_dy_normed[threadIdx.x] = apply_activation_grad<act_type>(fmaf(fwd_acc, inv_rms, bias), dy) * inv_rms;
 	__syncthreads();
-	const int block_base_outc = blockIdx.y * channels_per_block;
 	for (int inc_base = 0; inc_base < InC; inc_base += channels_per_block)
 	{
 		const int curr_inc = inc_base + threadIdx.x;
@@ -732,11 +737,12 @@ template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block
 __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_weights, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
-	const int outc = blockIdx.x * channels_per_block + threadIdx.x;
+	const int block_base_outc = blockIdx.x * channels_per_block;
+	const int outc = block_base_outc + threadIdx.x;
 	__shared__ float smem_warps[warps];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (outc >= OutC || blockIdx.y >= InC) return;
-	const int padding = kernel_size == stride ? 0 : (kernel_size - 1) >> 1;
+	const int padding = kernel_size > stride ? ((kernel_size - stride + 1) >> 1) : 0;
 	const int lane_id = threadIdx.x & 31;
 	const int warp_id = threadIdx.x >> 5;
 	const int NHW_out = Dimension_out * Dimension_out;
@@ -745,7 +751,7 @@ __global__ void convDenseBwdGradWeightKernel(const uint32_t* __restrict__ input,
 	const int outc_groups = outc * k_sq * groups_per_in;
 	[[maybe_unused]] const float bias = biases[outc];
 	float sum_grad_w[k_sq] = {};
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC - block_base_outc, channels_per_block)));
 	for (int p = 0; p < NHW_out; ++p)
 	{
 		const int h_in_start = p / Dimension_out * stride - padding;
@@ -814,11 +820,12 @@ template <E_ActivationType act_type, int kernel_size = 4, int channels_per_block
 __global__ void convDenseBwdGradBiasKernel(const uint32_t* __restrict__ input, const int8_t* __restrict__ input_scales, const uint32_t* __restrict__ weights, const int8_t* __restrict__ weight_scales, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int InC, int OutC, int Dimension_in, int Dimension_out, int stride)
 {
 	constexpr int k_sq = kernel_size * kernel_size, warps = channels_per_block >> 5;
-	const int outc = blockIdx.x * channels_per_block + threadIdx.x;
+	const int block_base_outc = blockIdx.x * channels_per_block;
+	const int outc = block_base_outc + threadIdx.x;
 	__shared__ float smem_warps[warps];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (outc >= OutC) return;
-	const int padding = kernel_size == stride ? 0 : (kernel_size - 1) >> 1;
+	const int padding = kernel_size > stride ? ((kernel_size - stride + 1) >> 1) : 0;
 	const int lane_id = threadIdx.x & 31;
 	const int warp_id = threadIdx.x >> 5;
 	const int NHW_out = Dimension_out * Dimension_out;
@@ -827,7 +834,7 @@ __global__ void convDenseBwdGradBiasKernel(const uint32_t* __restrict__ input, c
 	const int outc_groups = outc * k_sq * groups_per_in;
 	[[maybe_unused]] const float bias = biases[outc];
 	float bias_grad_accumulator = 0.0f;
-	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC, channels_per_block)));
+	const float min_inv_chunk_out = __frcp_rn(static_cast<float>(min(OutC - block_base_outc, channels_per_block)));
 	for (int p = 0; p < NHW_out; ++p)
 	{
 		const int h_in_start = p / Dimension_out * stride - padding;
@@ -1312,8 +1319,9 @@ __global__ void __launch_bounds__(channels_per_block, 4) mambaSSMFwdOutProjKerne
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int min_chunk_outc = min(OutC - blockIdx.x * channels_per_block, channels_per_block);
 	__syncthreads();
-	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
+	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon));
 	output[oc] = apply_activation<act_type>(fmaf(acc, inv_rms, bias));
 }
 template <int threads_per_block = gpu_block_threads>
@@ -1361,7 +1369,8 @@ template <E_ActivationType act_type, int channels_per_block = gpu_block_threads>
 __global__ void mambaSSMBwdNormActKernel(float* __restrict__ raw_out_to_g_normed, const float* __restrict__ biases, const float* __restrict__ grad_output, float* __restrict__ grad_biases, int OutC)
 {
 	constexpr int warps = channels_per_block >> 5;
-	const int oc = blockIdx.x * channels_per_block + threadIdx.x;
+	const int block_base_outc = blockIdx.x * channels_per_block;
+	const int oc = block_base_outc + threadIdx.x;
 	__shared__ float smem_warps[warps];
 	if (threadIdx.x < warps) smem_warps[threadIdx.x] = 0.0f;
 	if (oc >= OutC) return;
@@ -1382,8 +1391,9 @@ __global__ void mambaSSMBwdNormActKernel(float* __restrict__ raw_out_to_g_normed
 		for (int offset = warps >> 1; offset > 0; offset >>= 1) block_sq += __shfl_xor_sync(0xFFFFFFFF, block_sq, offset);
 		if (lane_id == 0) smem_warps[0] = block_sq;
 	}
+	const int min_chunk_outc = min(OutC - block_base_outc, channels_per_block);
 	__syncthreads();
-	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min(OutC, channels_per_block))), epsilon));
+	const float inv_rms = OutC < 2 ? 1.0f : __frsqrt_rn(fmaf(smem_warps[0], __frcp_rn(static_cast<float>(min_chunk_outc)), epsilon));
 	const float g_act = apply_activation_grad<act_type>(fmaf(raw_val, inv_rms, bias), dy);
 	grad_biases[oc] = g_act;
 	raw_out_to_g_normed[oc] = g_act * inv_rms;

@@ -30,21 +30,21 @@ public:
 		out_channels(outChannels), stream_forward(stream_fwd), stream_backward(stream_bwd),
 		pipo_db(db_pipo), pipo_db_num_groups(db_pipo_num_groups)
 	{
-		int in_channels = inChannels, middle_channels = in_channels << 2;
+		int in_channels = inChannels, middle_channels = in_channels * patch_stride_shift;
 		*total_mem_main_host = *total_mem_main_host + align16(out_channels * sizeof(float)) * 2;
-		conv_layers.reserve(4);
-		for (int i = in_dimension; i > 1; i >>=4)
+		conv_layers.reserve(patch_stride_shift);
+		for (int i = in_dimension; i > 1; i >>= patch_stride_shift)
 		{
-			const int max_output_dim = std::max(1, i >> 4);
+			const int max_output_dim = std::max(1, i >> patch_stride_shift);
 			const int local_pipo_db = std::max(middle_channels * max_output_dim * max_output_dim, in_channels * i * i);
 			const int local_pipo_db_num_groups = local_pipo_db >> 5;
 			if (*pipo_db < local_pipo_db) *pipo_db = local_pipo_db;
 			if (*pipo_db_num_groups < local_pipo_db_num_groups) *pipo_db_num_groups = local_pipo_db_num_groups;
-			conv_layers.push_back(std::make_unique<ConvLayer>(in_channels, middle_channels, i < 16 ? i : 16, i < 16 ? i : 16, i, max_output_dim, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::Silu));
+			conv_layers.push_back(std::make_unique<ConvLayer>(in_channels, middle_channels, i < patch_stride ? i + patch_kernel_shift : patch_kernel, i < patch_stride ? i : patch_stride, i, max_output_dim, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::Silu));
 			in_channels = middle_channels;
-			middle_channels = in_channels << 2;
+			middle_channels = in_channels * patch_stride_shift;
 		}
-		evaluator = std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::None, 8.3f, 0.005f);
+		evaluator = std::make_unique<MambaLayer>(in_channels, out_channels, stream_forward, total_size_grad_weights, total_size_grad_biases, stream_backward, learningRate, penalty, total_mem_main_device, total_mem_main_host, nullptr, nullptr, E_ActivationType::None, 7.0f, 0.005f);
     }
 	void initData(bool isLoaded, std::string dir_path, uint8_t*& current_dev_main_ptr, uint8_t*& current_host_main_ptr, uint8_t*& dev_side_ptr_weights, uint8_t*& dev_side_ptr_biases, int total_size_grad_weights, int total_size_grad_biases, uint8_t*& dev_main_ptr_buffer_a, uint8_t*& dev_main_ptr_buffer_a_scales, uint8_t*& dev_main_ptr_buffer_b, uint8_t*& dev_main_ptr_buffer_b_scales, uint8_t*& dev_main_ptr_grad_buffer_a)
 	{
