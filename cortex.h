@@ -670,7 +670,7 @@ public:
 								   align16(total_size_grad_biases * sizeof(float)) +
 								   align16(conv_blocks.size() * pipo_db_num_groups * sizeof(uint32_t) << 2) +
 								   align16(conv_blocks.size() * pipo_db_num_groups * sizeof(int8_t)) +
-								   align16(pipo_db * sizeof(float)) * 4 +
+								   align16(pipo_db * sizeof(float)) * 5 +
 								   align16(final_output_channels_padded * sizeof(float)) +
 								   align16(total_learnable_data * sizeof(float)) * 2;
 		total_host_bytes_main += align16((final_output_channels_padded + total_bits_per_element - 1) / total_bits_per_element * sizeof(action_type)) * 2;
@@ -689,7 +689,8 @@ public:
 		uint8_t* dev_main_ptr = dev_main_ptr_buffer_b_scales + align16(pipo_db_num_groups * sizeof(int8_t));
 		uint8_t* dev_side_ptr_weights = global_device_side_arena.data();
 		uint8_t* dev_side_ptr_biases = dev_side_ptr_weights + align16(total_size_grad_weights * sizeof(float));
-		uint8_t* dev_side_ptr_grad_buffer_a = dev_side_ptr_biases + align16(total_size_grad_biases * sizeof(float));
+		uint8_t* dev_side_ptr_dy_normed_buf = dev_side_ptr_biases + align16(total_size_grad_biases * sizeof(float));
+		uint8_t* dev_side_ptr_grad_buffer_a = dev_side_ptr_dy_normed_buf + align16(pipo_db * sizeof(float));
 		uint8_t* dev_side_ptr_grad_buffer_b = dev_side_ptr_grad_buffer_a + align16(pipo_db * sizeof(float));
 		uint8_t* dev_side_ptr_grad_residual = dev_side_ptr_grad_buffer_b + align16(pipo_db * sizeof(float));
 		uint8_t* dev_side_ptr = dev_side_ptr_grad_residual + align16(pipo_db * sizeof(float));
@@ -713,15 +714,15 @@ public:
 		w_bytes = align16(blocks_data_size * sizeof(int8_t));
 		exp.blocks_data_scales.resize(reinterpret_cast<int8_t*>(dev_main_ptr), blocks_data_size, MemoryType::Device);
 		dev_main_ptr += w_bytes;
-		patcher->initData(isLoaded, (std::filesystem::path(dir_path) / "patcher_layer.bin").string(), dev_main_ptr, host_main_ptr, dev_side_ptr_weights, dev_side_ptr_biases, is_in_inference, &host_mad_ptr, &host_mao_ptr, total_size_grad_weights, total_size_grad_biases);
-		for(int i = 0; i < conv_blocks.size(); ++i) conv_blocks[i]->initData(isLoaded, (std::filesystem::path(dir_path) / std::to_string(i)).string(), dev_main_ptr, host_main_ptr, dev_side_ptr_weights, dev_side_ptr_biases, is_in_inference, host_mad_ptr, host_mao_ptr, dev_side_ptr_grad_buffer_a, dev_side_ptr_grad_buffer_b, dev_side_ptr_grad_residual, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, total_size_grad_weights, total_size_grad_biases);
+		patcher->initData(isLoaded, (std::filesystem::path(dir_path) / "patcher_layer.bin").string(), dev_main_ptr, host_main_ptr, dev_side_ptr_weights, dev_side_ptr_biases, dev_side_ptr_dy_normed_buf, is_in_inference, &host_mad_ptr, &host_mao_ptr, total_size_grad_weights, total_size_grad_biases, &pipo_db);
+		for(int i = 0; i < conv_blocks.size(); ++i) conv_blocks[i]->initData(isLoaded, (std::filesystem::path(dir_path) / std::to_string(i)).string(), dev_main_ptr, host_main_ptr, dev_side_ptr_weights, dev_side_ptr_biases, dev_side_ptr_dy_normed_buf, is_in_inference, host_mad_ptr, host_mao_ptr, dev_side_ptr_grad_buffer_a, dev_side_ptr_grad_buffer_b, dev_side_ptr_grad_residual, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, total_size_grad_weights, total_size_grad_biases);
 		mamba_block->initData(isLoaded, (std::filesystem::path(dir_path) / "mambas").string(), dev_main_ptr, host_main_ptr, dev_side_ptr, dev_side_ptr_weights, dev_side_ptr_biases, is_in_inference, host_mad_ptr, host_mao_ptr, dev_side_ptr_grad_buffer_a, dev_side_ptr_grad_residual, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, pipo_db_num_groups, total_size_grad_weights, total_size_grad_biases);
 		w_bytes = align16((final_output_channels_padded + total_bits_per_element - 1) / total_bits_per_element * sizeof(action_type));
 		action_ptr.resize(reinterpret_cast<action_type*>(host_main_ptr), (final_output_channels + total_bits_per_element - 1) / total_bits_per_element, 0, MemoryType::PinnedHost);
 		host_main_ptr += w_bytes;
 		action_prevs.resize(reinterpret_cast<action_type*>(host_main_ptr), action_ptr.size(), 0, MemoryType::PinnedHost);
 		host_main_ptr += w_bytes;
-		if (critic) critic->initData(isLoaded, (std::filesystem::path(dir_path) / "critic.bin").string(), dev_side_ptr, host_side_ptr, dev_side_ptr_weights, dev_side_ptr_biases, total_size_grad_weights, total_size_grad_biases, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, dev_side_ptr_grad_buffer_a);
+		if (critic) critic->initData(isLoaded, (std::filesystem::path(dir_path) / "critic.bin").string(), dev_side_ptr, host_side_ptr, dev_side_ptr_weights, dev_side_ptr_biases, dev_side_ptr_dy_normed_buf, total_size_grad_weights, total_size_grad_biases, dev_main_ptr_buffer_a, dev_main_ptr_buffer_a_scales, dev_main_ptr_buffer_b, dev_main_ptr_buffer_b_scales, dev_side_ptr_grad_buffer_a);
 		if (hall_of_shame) hall_of_shame->initData(host_side_ptr, blocks_data_size, static_cast<int>(conv_blocks.size()));
 		w_bytes = align16(conv_blocks.size() * pipo_db_num_groups * sizeof(uint32_t) << 2);
 		blocks_data.resize(reinterpret_cast<uint32_t*>(dev_side_ptr), conv_blocks.size() * pipo_db_num_groups << 2, MemoryType::Device);

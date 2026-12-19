@@ -11,7 +11,7 @@ private:
 	const float learning_rate, f_penalty;
 	universal_vector<uint32_t> weights;
 	universal_vector<int8_t> weight_scales;
-	universal_vector<float> master_weights, biases, grad_weights, grad_biases;
+	universal_vector<float> master_weights, biases, grad_weights, grad_biases, dy_normed_buf;
 public:
 	void generateFromRandom()
 	{
@@ -77,7 +77,7 @@ public:
 		if (total_learnable_data) *total_learnable_data = *total_learnable_data + real_size_weight + out_channels;
 		if (total_learnable_data_count) *total_learnable_data_count = *total_learnable_data_count + 2;
     }
-	void initData(bool isLoaded, std::string dir_path, uint8_t*& current_dev_main_ptr, uint8_t*& current_host_main_ptr, uint8_t*& dev_side_ptr_weights, uint8_t*& dev_side_ptr_biases, bool is_in_inference, float*** meta_adapted_data, size_t** meta_adapted_offsets, int total_size_grad_weights, int total_size_grad_biases)
+	void initData(bool isLoaded, std::string dir_path, uint8_t*& current_dev_main_ptr, uint8_t*& current_host_main_ptr, uint8_t*& dev_side_ptr_weights, uint8_t*& dev_side_ptr_biases, uint8_t*& dev_side_ptr_dy_normed_buf, bool is_in_inference, float*** meta_adapted_data, size_t** meta_adapted_offsets, int total_size_grad_weights, int total_size_grad_biases, int* pipo_db)
 	{
 		size_t w_bytes = align16(num_groups * sizeof(uint32_t) << 2);
 		weights.resize(reinterpret_cast<uint32_t*>(current_dev_main_ptr), num_groups << 2, MemoryType::Device);
@@ -95,6 +95,7 @@ public:
 		{
 			grad_weights.resize(reinterpret_cast<float*>(dev_side_ptr_weights), total_size_grad_weights, MemoryType::Device);
 			grad_biases.resize(reinterpret_cast<float*>(dev_side_ptr_biases), total_size_grad_biases, MemoryType::Device);
+			dy_normed_buf.resize(reinterpret_cast<float*>(dev_side_ptr_dy_normed_buf), *pipo_db, MemoryType::Device);
 			if (meta_adapted_data)
 			{
 				**meta_adapted_data = master_weights.data();
@@ -186,12 +187,13 @@ public:
 		else if (kernel_size > 1)
 		{
 			dim3 grid_b((out_channels + gpu_block_threads - 1) / gpu_block_threads);
-			dim3 grid_w((out_channels + gpu_block_threads - 1) / gpu_block_threads, in_channels);
+			const int chunk_size = 16;
+			dim3 grid_w((out_channels + gpu_block_threads - 1) / gpu_block_threads, in_channels, (kernel_size * kernel_size + chunk_size - 1) / chunk_size);
 			dim3 grid_i(dimension_out * dimension_out, (out_channels + gpu_block_threads - 1) / gpu_block_threads);
 			#define LAUNCH_CONV_DENSE_BWD_KERNEL(ACTIVATION, K_SIZE) \
-				LAUNCH_KERNEL((convDenseBwdGradBiasKernel<ACTIVATION, K_SIZE>), grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
-				LAUNCH_KERNEL((convDenseBwdGradWeightKernel<ACTIVATION, K_SIZE>), grid_w, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_weights.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
-				if (!is_grad_input_nullptr) LAUNCH_KERNEL((convDenseBwdGradInputKernel<ACTIVATION, K_SIZE>), grid_i, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels, dimension_in, dimension_out, stride)
+				LAUNCH_KERNEL((convDenseBwdGradBiasAndNormKernel<ACTIVATION, K_SIZE>), grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), dy_normed_buf.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
+				LAUNCH_KERNEL((convDenseBwdGradWeightKernel<K_SIZE, chunk_size>), grid_w, gpu_block_threads, 0, stream_backward, input, input_scales, dy_normed_buf.data(), grad_weights.data(), in_channels, out_channels, dimension_in, dimension_out, stride); \
+				if (!is_grad_input_nullptr) LAUNCH_KERNEL(convDenseBwdGradInputKernel<K_SIZE>, grid_i, gpu_block_threads, 0, stream_backward, dy_normed_buf.data(), master_weights.data(), grad_input, in_channels, out_channels, dimension_in, dimension_out, stride)
 			dispatch_activation(activation_type, [&](auto act_tag)
 			{
 				constexpr E_ActivationType ACT = decltype(act_tag)::value;
@@ -218,9 +220,9 @@ public:
 			dispatch_activation(activation_type, [&](auto act_tag)
 			{
 				constexpr E_ActivationType ACT = decltype(act_tag)::value;
-				LAUNCH_KERNEL(convPointwiseBwdGradBiasKernel<ACT>, grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), in_channels, out_channels, dimension_out * dimension_out);
-				LAUNCH_KERNEL(convPointwiseBwdGradWeightKernel<ACT>, grid_w, block_w, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_weights.data(), in_channels, out_channels, dimension_out * dimension_out);
-				if (!is_grad_input_nullptr) LAUNCH_KERNEL(convPointwiseBwdGradInputKernel<ACT>, grid_in, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, master_weights.data(), grad_input, in_channels, out_channels);
+				LAUNCH_KERNEL(convPointwiseBwdGradBiasAndNormKernel<ACT>, grid_b, gpu_block_threads, 0, stream_backward, input, input_scales, weights.data(), weight_scales.data(), biases.data(), grad_output, grad_biases.data(), dy_normed_buf.data(), in_channels, out_channels, dimension_out * dimension_out);
+				LAUNCH_KERNEL(convPointwiseBwdGradWeightKernel<>, grid_w, block_w, 0, stream_backward, input, input_scales, dy_normed_buf.data(), grad_weights.data(), in_channels, out_channels, dimension_out * dimension_out);
+				if (!is_grad_input_nullptr) LAUNCH_KERNEL(convPointwiseBwdGradInputKernel<>, grid_in, gpu_block_threads, 0, stream_backward, dy_normed_buf.data(), master_weights.data(), grad_input, in_channels, out_channels);
 			});
 		}
 		const float sum_sq_w = grad_weights.transform_reduce<float>(SquareOp<float>{}, real_size_weight, stream_backward);

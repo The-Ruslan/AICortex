@@ -97,6 +97,7 @@ public:
 				*target_ptr = *reinterpret_cast<uint4*>(local_target);
 			}, stream_backward);
 		}
+		checkCudaError(cudaStreamSynchronize(stream_backward));
 	}
 	void reset(cudaStream_t stream_lnk = 0) { for (int i = 0; i < mamba_layers.size(); i++) mamba_layers[i]->reset(stream_lnk); }
 	auto& get_output() { return mamba_layers[mamba_layers.size() < 1 ? 0 : mamba_layers.size() - 1]->get_output(); }
