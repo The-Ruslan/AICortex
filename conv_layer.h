@@ -187,7 +187,7 @@ public:
 		else if (kernel_size > 1)
 		{
 			dim3 grid_b((out_channels + gpu_block_threads - 1) / gpu_block_threads);
-			const int chunk_size = 16;
+			constexpr int chunk_size = 16;
 			dim3 grid_w((out_channels + gpu_block_threads - 1) / gpu_block_threads, in_channels, (kernel_size * kernel_size + chunk_size - 1) / chunk_size);
 			dim3 grid_i(dimension_out * dimension_out, (out_channels + gpu_block_threads - 1) / gpu_block_threads);
 			#define LAUNCH_CONV_DENSE_BWD_KERNEL(ACTIVATION, K_SIZE) \
